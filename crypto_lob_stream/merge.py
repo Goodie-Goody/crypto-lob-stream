@@ -31,10 +31,21 @@ How:
                 can't be matched, so it is left out and counted.
   snapshots     the main recording's; a second-recording snapshot only inside a stretch where
                 the main one has no message for longer than GAP_MS, to start the book again there.
+  perpetuals    funding, settled funding and liquidations are pushed by the exchange, so both
+                machines receive the same messages: a row is matched by what it says (exchange
+                time and values, the n-th such row matching the n-th), as Coinbase's and Kraken's
+                book rows are. Open interest is polled, each machine at its own times, so readings
+                never match: the second recording's are taken only where the main one has none for
+                longer than OI_GAP_MS, the same rule as for snapshots.
   clocks        the two machines' clocks differ. The second recording's receive times are put on
                 the main one's clock by the median difference over the messages both have, then
                 kept between the main recording's messages on either side, so the order the
                 export sorts by is the update ids' order. The offset is reported.
+
+From the command line, for several series and days:
+
+    crypto-lob-stream merge --main main/data --second second/data --out merged \
+        --series binance_futures.BTCUSDT kraken.BTCUSD --start 2026-12-18 --end 2026-12-26
 
 Returns counts: messages and trades from each recording, the clock offset, the breaks in the
 update-id chain before and after (a break the second recording filled is gone; one both
@@ -52,10 +63,20 @@ from pathlib import Path
 
 from .export import DEPTH_COLS, SNAP_COLS, TRADE_COLS, _files_for, _index, _pl, _read_hour, venue_symbol
 from .reconstruct import _link_offset
-from .venues import NO_IDS, SPOT_PAPER, canonical_series, native_symbol, split_series
+from .schemas import FUNDING_SCHEMA, FUNDING_SETTLEMENT_SCHEMA, LIQUIDATION_SCHEMA, OPEN_INTEREST_SCHEMA
+from .venues import NO_IDS, PERPS, SPOT_PAPER, canonical_series, native_symbol, split_series
 
 GAP_MS = 5_000          # no main-recording message for this long: a stretch the second may restart
 MARGIN = timedelta(minutes=2)    # read the second recording a little wider: its clock is shifted
+OI_GAP_MS = 60_000      # open interest: the second's readings only where the main has none this long
+
+# perpetual tables: (columns, how they are merged, the columns that say what a row is)
+PERP_TABLES = {
+    "funding": (FUNDING_SCHEMA.names, "content", ["exchange_ts", "mark_price", "funding_rate", "next_funding_ms"]),
+    "funding_settlements": (FUNDING_SETTLEMENT_SCHEMA.names, "content", ["exchange_ts", "funding_rate"]),
+    "liquidations": (LIQUIDATION_SCHEMA.names, "content", ["exchange_ts", "side", "price", "quantity"]),
+    "open_interest": (OPEN_INTEREST_SCHEMA.names, "gap", None),
+}
 
 
 def _folder(venue: str, symbol: str) -> str:
@@ -110,6 +131,45 @@ def _offset_by_rows(main_depth, second_depth) -> int | None:
     if not both.height:
         return None
     return int(both.select((pl.col("timestamp_ms") - pl.col("timestamp_ms_2")).median()).item())
+
+
+def _quiet(main_times: list, t: int, gap_ms: int) -> bool:
+    """No main-recording time within gap_ms of t, on either side (main_times sorted)."""
+    i = bisect.bisect_left(main_times, t)
+    before = main_times[i - 1] if i else None
+    after = main_times[i] if i < len(main_times) else None
+    return (before is None or t - before > gap_ms) and (after is None or after - t > gap_ms)
+
+
+def _content_keys(df, what):
+    """A key per row from what it says and which such row it is; none without an exchange time."""
+    pl = _pl()
+    n = pl.int_range(pl.len()).over(what)
+    ok = pl.col("exchange_ts").is_not_null() & (pl.col("exchange_ts") > 0)
+    return df.with_columns(pl.when(ok).then(pl.struct(*what, n.alias("_n")).hash()).alias("_key"))
+
+
+def _merge_perp(main_df, second_df, how, what, stats, table):
+    """One perpetual table, both recordings already on main's clock. Returns the merged rows."""
+    pl = _pl()
+    stats[f"{table}_second"] = stats[f"{table}_second_without_time"] = 0
+    if not second_df.height:
+        return main_df.with_columns(pl.lit("main").alias("source")) if main_df.height else main_df
+    if how == "gap":
+        times = sorted(main_df["timestamp_ms"].to_list()) if main_df.height else []
+        keep = [_quiet(times, t, OI_GAP_MS) for t in second_df["timestamp_ms"].to_list()]
+        add = second_df.filter(pl.Series(keep, dtype=pl.Boolean))
+    else:
+        mk = _content_keys(main_df, what) if main_df.height else main_df
+        sk = _content_keys(second_df, what)
+        stats[f"{table}_second_without_time"] = sk["_key"].null_count()
+        have = set(mk["_key"].drop_nulls().to_list()) if main_df.height else set()
+        add = sk.filter(pl.col("_key").is_not_null() & ~pl.col("_key").is_in(list(have))).drop("_key")
+    stats[f"{table}_second"] = add.height
+    parts = [x.with_columns(pl.lit(src).alias("source")) for x, src in ((main_df, "main"), (add, "second")) if x.height]
+    if not parts:
+        return pl.DataFrame()
+    return pl.concat(parts, how="diagonal_relaxed").sort("timestamp_ms", maintain_order=True)
 
 
 def silences(depth) -> int:
@@ -205,14 +265,7 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
     if ss.height:
         ss = ss.with_columns(pl.col("timestamp_ms") + shift).filter(in_day)
         main_times = sorted(md["timestamp_ms"].unique().to_list()) if md.height else []
-        keep = []
-        for t in ss["timestamp_ms"].unique(maintain_order=True).to_list():
-            i = bisect.bisect_left(main_times, t)
-            before = main_times[i - 1] if i else None
-            after = main_times[i] if i < len(main_times) else None
-            quiet = (before is None or t - before > GAP_MS) and (after is None or after - t > GAP_MS)
-            if quiet:
-                keep.append(t)
+        keep = [t for t in ss["timestamp_ms"].unique(maintain_order=True).to_list() if _quiet(main_times, t, GAP_MS)]
         if keep:
             add = ss.filter(pl.col("timestamp_ms").is_in(keep)).with_columns(pl.lit("second").alias("source"))
             snaps_extra = add["timestamp_ms"].n_unique()
@@ -237,9 +290,33 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
                                how="diagonal_relaxed").sort("timestamp_ms", maintain_order=True)
     stats["trades_main"] = mt.height
 
-    for table, df in (("depth", depth), ("snapshots", snaps), ("trades", trades)):
+    # ── perpetuals: funding, settlements, liquidations, open interest ─────────────────────────────
+    perps = {}
+    if venue in PERPS:
+        for table, (cols, how, what) in PERP_TABLES.items():
+            mp = _read_day(main, table, venue, folder, day, cols)
+            sp = _read_day(second, table, venue, folder, day, cols, MARGIN)
+            if sp.height:
+                sp = sp.with_columns(pl.col("timestamp_ms") + shift).filter(in_day)
+            if "exchange_ts" not in mp.columns:
+                mp = pl.DataFrame()                   # _read_day's empty frame
+            perps[table] = _merge_perp(mp, sp, how, what, stats, table)
+            stats[f"{table}_main"] = mp.height
+
+    for table, df in (("depth", depth), ("snapshots", snaps), ("trades", trades), *perps.items()):
         if df.height:
             out = dest / table / venue / folder / f"{day.isoformat()}.parquet"
             out.parent.mkdir(parents=True, exist_ok=True)
             df.write_parquet(out, compression="zstd")
     return stats
+
+
+def merge_days(main: str | Path, second: str | Path, dest: str | Path, series: list[str], start: date, end: date) -> list[dict]:
+    """merge_series for each series and each day from start to end (both included). One result each."""
+    out = []
+    d = start
+    while d <= end:
+        for s in series:
+            out.append(merge_series(main, second, dest, s, d))
+        d += timedelta(days=1)
+    return out

@@ -245,6 +245,18 @@ def main():
     export_parser.add_argument("--end", required=True, help="last day, YYYY-MM-DD (UTC)")
     export_parser.add_argument("--workers", type=int, default=4)
 
+    # -- merge subcommand
+    merge_parser = subparsers.add_parser(
+        "merge",
+        help="Merge two recordings of the same series (two machines, or an overlap), each message once (needs polars).",
+    )
+    merge_parser.add_argument("--main", required=True, help="the main recording (kept as it is where it has a message)")
+    merge_parser.add_argument("--second", required=True, help="the second recording (fills what the main one lost)")
+    merge_parser.add_argument("--out", required=True, help="output folder, in the recorder's layout, one file a day")
+    merge_parser.add_argument("--series", nargs="+", required=True, help="e.g. binance_futures.BTCUSDT kraken.BTCUSD")
+    merge_parser.add_argument("--start", required=True, help="first day, YYYY-MM-DD (UTC)")
+    merge_parser.add_argument("--end", help="last day (default: the first)")
+
     # -- features subcommand
     feat_parser = subparsers.add_parser(
         "features",
@@ -321,6 +333,20 @@ def main():
 
     if args.command == "features":
         run_features(args)
+        return
+
+    if args.command == "merge":
+        import json
+        from datetime import date
+        from .merge import merge_days
+        try:
+            start = date.fromisoformat(args.start)
+            end = date.fromisoformat(args.end) if args.end else start
+            results = merge_days(args.main, args.second, args.out, args.series, start, end)
+        except (ValueError, OSError, ImportError) as e:
+            raise SystemExit(f"merge: {e}") from None
+        for r in results:                              # one line per series and day
+            print(json.dumps(r))
         return
 
     # Default: stream

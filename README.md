@@ -142,6 +142,8 @@ Don't replay `depth` by hand without reading about [ghost levels](https://github
 
 Gap detection is on by default, and Kraken's checksums can be verified with `verify_checksums=True`. `audit_coverage()` checks files you already have. Here is [how each check works](https://github.com/Goodie-Goody/crypto-lob-stream/blob/main/docs/DATA_QUALITY.md).
 
+Two recordings of the same series, from two machines or a restart with an overlap, can be merged so each fills the other's gaps: `crypto-lob-stream merge --main A --second B --out C --series binance_futures.BTCUSDT --start 2026-12-18 --end 2026-12-26` (or `crypto_lob_stream.merge.merge_series`). Every message is taken once, the main recording's where it has it, and every row says which recording it came from. Needs polars.
+
 ## Known limitations
 
 - After a gap, Binance books are repaired at once. Bybit and OKX books have to wait for the exchange's next snapshot or a reconnect.

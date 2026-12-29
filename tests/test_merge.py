@@ -334,3 +334,149 @@ def test_coinbase_merges_the_same_way(tmp_path):
     merged = pl.read_parquet(tmp_path / "merged" / "depth" / "coinbase" / "BTC-USD" / f"{DAY}.parquet")
     assert merged.select(KEY).sort(KEY).equals(depth.select(KEY).sort(KEY))
     assert stats["clock_offset_ms"] == OFFSET and stats["silences_merged"] == 0
+
+
+# ── perpetuals: funding, settlements, liquidations, open interest ─────────────────────────────────────
+
+def _perp_original(minutes=60):
+    secs = minutes * 60
+    funding = pl.DataFrame({"timestamp_ms": [T0 + i * 1000 + 3 for i in range(secs)],
+                            "exchange_ts": [T0 + i * 1000 for i in range(secs)],
+                            "exchange": "binance_futures", "asset": "BTCUSDT",
+                            "mark_price": [100.0 + (i % 50) * 0.01 for i in range(secs)],
+                            "funding_rate": [1e-4] * secs, "next_funding_ms": [T0 + 7 * 3_600_000] * secs})
+    liq_t = [T0 + m * 60_000 + 500 for m in range(minutes)]
+    liqs = pl.DataFrame({"timestamp_ms": [t + 4 for t in liq_t], "exchange_ts": liq_t,
+                         "exchange": "binance_futures", "asset": "BTCUSDT",
+                         "side": ["sell" if m % 2 else "buy" for m in range(minutes)],
+                         "price": [100.0 + m for m in range(minutes)], "quantity": [1.0] * minutes})
+    again = liqs.filter(pl.col("price") == 111.0).with_columns(pl.col("timestamp_ms") + 7)
+    liqs = pl.concat([liqs, again]).sort("timestamp_ms")                   # the same liquidation sent twice, 7 ms apart
+    settle = pl.DataFrame({"timestamp_ms": [T0 + 30 * 60_000], "exchange_ts": [T0 - 3_600_000],
+                           "exchange": "binance_futures", "asset": "BTCUSDT",
+                           "funding_rate": [9e-5], "mark_price": [100.0]})
+    return funding, liqs, settle
+
+
+def _polls(minutes, every_s, start_s):
+    """One machine's open-interest polls: its own times, the exchange's time of each answer."""
+    t = [T0 + (start_s + k * every_s) * 1000 for k in range(minutes * 60 // every_s)]
+    return pl.DataFrame({"timestamp_ms": [x + 40 for x in t], "exchange_ts": t, "exchange": "binance_futures",
+                         "asset": "BTCUSDT", "open_interest": [5_000.0 + (x // 1000) % 9 for x in t],
+                         "open_interest_value": [5e5] * len(t)})
+
+
+def _perp_record(root, tables, gaps, shift=0):
+    for table, df in tables.items():
+        cut = _cut(df, gaps).with_columns(pl.col("timestamp_ms") - shift)
+        folder = root / table / "binance_futures" / "BTCUSDT"
+        folder.mkdir(parents=True, exist_ok=True)
+        cut.write_parquet(folder / f"{DAY}.parquet")
+
+
+@pytest.fixture
+def perp_split(tmp_path):
+    funding, liqs, settle = _perp_original()
+    depth, snaps, trades = _original()
+    main = {"funding": funding, "liquidations": liqs, "funding_settlements": settle, "open_interest": _polls(60, 5, 0),
+            "depth": depth, "snapshots": snaps, "trades": trades}
+    second = {**main, "open_interest": _polls(60, 5, 2)}                     # polled 2 s later each time
+    _perp_record(tmp_path / "main", main, gaps=[(10, 12)])
+    _perp_record(tmp_path / "second", second, gaps=[(40, 41)], shift=OFFSET)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", DAY)
+    read = lambda t: pl.read_parquet(tmp_path / "merged" / t / "binance_futures" / "BTCUSDT" / f"{DAY}.parquet")  # noqa: E731
+    return main, stats, read
+
+
+def test_funding_rows_are_matched_by_what_they_say(perp_split):
+    main, stats, read = perp_split
+    got = read("funding")
+    key = ["exchange_ts", "mark_price"]
+    assert got.select(key).sort(key).equals(main["funding"].select(key).sort(key))   # every second once
+    assert stats["funding_second"] == 120 and got["timestamp_ms"].is_sorted()
+
+
+def test_liquidations_keep_a_repeat_and_double_nothing(perp_split):
+    main, stats, read = perp_split
+    got = read("liquidations")
+    key = ["exchange_ts", "side", "price"]
+    assert got.select(key).sort(key).equals(main["liquidations"].select(key).sort(key))
+    assert stats["liquidations_second"] == 3 and got.filter(pl.col("price") == 111.0).height == 2   # minutes 10, 11 and the repeat
+
+
+def test_a_settlement_both_have_is_kept_once(perp_split):
+    _, stats, read = perp_split
+    assert read("funding_settlements").height == 1 and stats["funding_settlements_second"] == 0
+
+
+def test_open_interest_from_the_second_only_fills_the_main_recordings_silence(perp_split):
+    """Polled at different times by each machine, so never the same reading: the second's go in
+    only where the main has none for over a minute (its 10:00-12:00 outage)."""
+    main, stats, read = perp_split
+    got = read("open_interest")
+    filled = got.filter(pl.col("source") == "second")
+    gap0, gap1 = T0 + 10 * 60_000, T0 + 12 * 60_000
+    assert filled.height and filled["timestamp_ms"].min() > gap0 + 60_000 - 5_000 and filled["timestamp_ms"].max() < gap1 - 60_000 + 5_000
+    assert got.filter(pl.col("source") == "main").height == main["open_interest"].pipe(_cut, [(10, 12)]).height
+    assert stats["open_interest_second"] == filled.height and got["timestamp_ms"].is_sorted()
+
+
+def test_spot_venues_get_no_perpetual_tables(split):
+    _, _, stats, dest = split
+    assert not (dest / "funding").exists() and "funding_second" not in stats
+
+
+def test_filled_perpetual_rows_are_put_on_the_main_recordings_clock(perp_split):
+    main, _, read = perp_split
+    filled = read("funding").filter(pl.col("source") == "second").select("exchange_ts", "timestamp_ms")
+    truth = main["funding"].select("exchange_ts", "timestamp_ms")
+    assert filled.join(truth, on="exchange_ts", suffix="_true").select(
+        (pl.col("timestamp_ms") == pl.col("timestamp_ms_true")).all()).item()      # 37 ms behind, put right
+
+
+def test_a_repeat_the_main_recording_lost_once_comes_back(tmp_path):
+    """The exchange sent a liquidation twice; the main recording kept the first and lost the second."""
+    funding, liqs, settle = _perp_original(minutes=5)
+    depth, snaps, trades = _original(minutes=5)
+    rep = liqs.filter(pl.col("price") == 102.0)
+    liqs = pl.concat([liqs, rep.with_columns(pl.col("timestamp_ms") + 7)]).sort("timestamp_ms")
+    lost = liqs.filter(~((pl.col("price") == 102.0) & (pl.col("timestamp_ms") == rep["timestamp_ms"][0] + 7)))
+    base = {"funding": funding, "funding_settlements": settle, "open_interest": _polls(5, 5, 0),
+            "depth": depth, "snapshots": snaps, "trades": trades}
+    _perp_record(tmp_path / "main", {**base, "liquidations": lost}, gaps=[])
+    _perp_record(tmp_path / "second", {**base, "liquidations": liqs}, gaps=[], shift=OFFSET)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", DAY)
+    got = pl.read_parquet(tmp_path / "merged" / "liquidations" / "binance_futures" / "BTCUSDT" / f"{DAY}.parquet")
+    assert got.filter(pl.col("price") == 102.0).height == 2 and stats["liquidations_second"] == 1
+
+
+def test_the_cli_merges_each_series_and_day(tmp_path, monkeypatch, capsys):
+    import json
+    from crypto_lob_stream import cli
+    depth, snaps, trades = _original(minutes=5)
+    _record(tmp_path / "main", depth, snaps, trades, gaps=[(1, 2)])
+    _record(tmp_path / "second", depth, snaps, trades, gaps=[], shift=OFFSET)
+    monkeypatch.setattr("sys.argv", ["crypto-lob-stream", "merge", "--main", str(tmp_path / "main"),
+                                     "--second", str(tmp_path / "second"), "--out", str(tmp_path / "merged"),
+                                     "--series", "binance.BTCUSDT", "--start", str(DAY)])
+    cli.main()
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert [(r["series"], r["day"]) for r in lines] == [("binance.BTCUSDT", str(DAY))]
+    assert lines[0]["messages_second"] == 600 and lines[0]["clock_offset_ms"] == OFFSET
+    assert _read(tmp_path / "merged", "depth").height == depth.height
+
+
+def test_the_cli_says_what_was_wrong_with_a_bad_series(tmp_path, monkeypatch):
+    from crypto_lob_stream import cli
+    monkeypatch.setattr("sys.argv", ["crypto-lob-stream", "merge", "--main", str(tmp_path), "--second", str(tmp_path),
+                                     "--out", str(tmp_path / "o"), "--series", "nowhere.BTCUSDT", "--start", str(DAY)])
+    with pytest.raises(SystemExit, match="merge:"):
+        cli.main()
+
+
+def test_merge_days_covers_every_day_of_the_range(tmp_path):
+    from datetime import timedelta
+    from crypto_lob_stream.merge import merge_days
+    got = merge_days(tmp_path, tmp_path, tmp_path / "o", ["binance.BTCUSDT", "kraken.BTCUSD"], DAY, DAY + timedelta(days=2))
+    assert [(r["series"], r["day"]) for r in got] == [(s, str(DAY + timedelta(days=i))) for i in range(3)
+                                                      for s in ("binance.BTCUSDT", "kraken.BTCUSD")]
