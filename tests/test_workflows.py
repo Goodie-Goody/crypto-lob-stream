@@ -114,23 +114,81 @@ def test_dependabot_never_raises_a_minimum_version():
     assert pip == {"/": "widen", "/.github/requirements": "lockfile-only"}
 
 
+CHECK = "python3 .github/scripts/check_pr_description.py"
+
+
+def _description_check_problems(wf: dict, folder=FOLDER) -> list[str]:
+    """Every way this workflow could stop enforcing the description rules; empty when it enforces them."""
+    found = []
+    if set(_triggers(wf)) != {"pull_request"}:
+        found.append(f"triggers are {sorted(map(str, _triggers(wf)))}, not pull_request only")
+    elif "edited" not in (_triggers(wf)["pull_request"] or {}).get("types", []):
+        found.append("not run again when the description is edited")
+    if _uses_pr_target(folder):
+        found.append("a workflow uses pull_request_target")
+    if "defaults" in wf:
+        found.append("workflow defaults can change how the check's command runs")
+    runs = []
+    for name, job in wf["jobs"].items():
+        if job.get("permissions", wf.get("permissions")) != {"contents": "read"}:
+            found.append(f"job {name}: permissions are not contents: read")
+        for key in ("if", "continue-on-error", "defaults"):
+            if key in job:
+                found.append(f"job {name}: has {key}, so the check can be skipped or its failure ignored")
+        checkouts = 0
+        for step in job["steps"]:
+            for key in ("if", "continue-on-error", "shell"):
+                if key in step:
+                    found.append(f"job {name}: a step has {key}, so it can be skipped or its failure ignored")
+            if "actions/checkout" in step.get("uses", ""):
+                checkouts += 1
+                if step.get("with", {}).get("ref") != "${{ github.event.pull_request.base.sha }}":
+                    found.append(f"job {name}: a checkout does not take main's commit")
+            if "run" in step:
+                runs.append(step["run"])
+        if not checkouts:
+            found.append(f"job {name}: no checkout of main's commit")
+    if runs != [CHECK]:
+        found.append(f"commands are {runs}, not the check alone")
+    return found
+
+
 def test_the_description_check_runs_mains_rules_and_only_them():
     """pull_request_target is blocked in public repositories since 2 December 2026 (the run ends in
     startup_failure, before any job), so the check uses pull_request. Every checkout in it takes
-    main's commit, so the script and template are never the pull request's own; and this test, run
-    on every pull request, is what a pull request would have to change to weaken the check."""
+    main's commit, so the script and template are never the pull request's own; nothing can skip
+    the check or ignore its failure; and this test, run on every pull request, is what a pull
+    request would have to change to weaken the check."""
     wf = yaml.safe_load((FOLDER / "pr-description.yml").read_text())
-    assert set(_triggers(wf)) == {"pull_request"}
-    assert "edited" in _triggers(wf)["pull_request"]["types"]          # a fixed description is checked again
-    assert _uses_pr_target(FOLDER) == []
-    runs = [st["run"] for job in wf["jobs"].values() for st in job["steps"] if "run" in st]
-    assert runs == ["python3 .github/scripts/check_pr_description.py"]  # the check itself, and only it
-    for job in wf["jobs"].values():
-        assert job.get("permissions", wf.get("permissions")) == {"contents": "read"}
-        checkouts = [st for st in job["steps"] if "actions/checkout" in st.get("uses", "")]
-        assert checkouts
-        for step in checkouts:
-            assert step.get("with", {}).get("ref") == "${{ github.event.pull_request.base.sha }}", step
+    assert _description_check_problems(wf) == []
+
+
+def _job(wf):
+    return next(iter(wf["jobs"].values()))
+
+
+def _check_step(wf):
+    return next(st for st in _job(wf)["steps"] if st.get("run") == CHECK)
+
+
+@pytest.mark.parametrize("weaken", [
+    lambda wf: _check_step(wf).update({"if": "false"}),                     # the check never runs
+    lambda wf: _check_step(wf).update({"continue-on-error": True}),         # its failure is ignored
+    lambda wf: _job(wf).update({"if": "false"}),
+    lambda wf: _job(wf).update({"continue-on-error": True}),
+    lambda wf: _check_step(wf).update({"shell": "bash {0} || true"}),       # the shell swallows the failure
+    lambda wf: wf.update({"defaults": {"run": {"shell": "bash {0} || true"}}}),
+    lambda wf: _check_step(wf).update({"run": CHECK + " || true"}),
+    lambda wf: _job(wf)["steps"][0]["with"].pop("ref"),                     # the pull request's own script
+    lambda wf: _triggers(wf).update({"pull_request_target": None}),
+    lambda wf: _triggers(wf)["pull_request"].update({"types": ["opened"]}),  # an edit is never checked again
+    lambda wf: _job(wf).update({"permissions": {"contents": "write"}}),
+], ids=["step if", "step continue-on-error", "job if", "job continue-on-error", "step shell", "defaults shell",
+        "command || true", "checkout of the PR", "pull_request_target", "edits not checked", "write access"])
+def test_every_way_of_weakening_the_check_is_caught(weaken, tmp_path):
+    wf = yaml.safe_load((FOLDER / "pr-description.yml").read_text())
+    weaken(wf)
+    assert _description_check_problems(wf, tmp_path) != []
 
 
 def test_pull_request_target_is_found_however_it_is_written(tmp_path):
