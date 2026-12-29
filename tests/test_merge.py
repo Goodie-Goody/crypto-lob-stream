@@ -155,11 +155,6 @@ def test_the_export_reads_the_merged_day(split, tmp_path):
     assert ob.filter(pl.col("event_type") == "update")["final_update_id"].n_unique() == 36_000   # every message
 
 
-def test_venues_without_ids_are_refused():
-    with pytest.raises(ValueError, match="no sequence ids"):
-        merge_series("a", "b", "c", "kraken.BTCUSD", DAY)
-
-
 def test_no_shared_messages_means_no_offset():
     a = pl.DataFrame({"timestamp_ms": [1, 2], "last_update_id": [1, 2]})
     b = pl.DataFrame({"timestamp_ms": [5], "last_update_id": [9]})
@@ -202,3 +197,140 @@ def test_rows_in_both_a_flush_file_and_the_days_file_count_once(tmp_path):
     stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
     assert _read(tmp_path / "merged", "depth").height == depth.height
     assert _read(tmp_path / "merged", "trades").height == trades.height and stats["messages_second"] == 0
+
+
+
+# ── Coinbase and Kraken: no ids, so rows are matched by what they say ─────────────────────────────────
+
+def _kraken_original(minutes=30):
+    """Kraken-style messages: last_update_id = first_update_id = the exchange's time in ms. Every
+    second, two messages carry the same exchange ms and arrive 1 ms apart; every tenth second the
+    second of them repeats a row of the first (the same level set twice)."""
+    depth, trades = [], []
+    for k in range(minutes * 60 * 10):                      # ten a second
+        t = T0 + k * 100
+        ex = t - 20 if k % 10 else t - 21                   # k % 10 == 1 shares the exchange ms of k % 10 == 0
+        if k % 10 == 1:
+            ex = depth[-1]["exchange_ts"]
+        rows = [("bid", 100.0 - (k % 5) * 0.1, 1.0 + k % 3), ("ask", 100.1 + (k % 4) * 0.1, 2.0 + k % 2)]
+        if k % 100 == 1:
+            rows[0] = (depth[-2]["side"], depth[-2]["price"], depth[-2]["quantity"])     # a repeat
+        for side, px, q in rows:
+            depth.append({"timestamp_ms": t + (1 if k % 10 == 1 else 0) - (k % 10 == 1) * 99, "exchange_ts": ex,
+                          "side": side, "price": px, "quantity": q, "first_update_id": ex, "last_update_id": ex})
+        if k % 10 == 0:
+            trades.append({"timestamp_ms": t + 2, "exchange_ts": t - 19, "price": 100.05, "quantity": 0.1,
+                           "buyer_maker": k % 20 == 0, "trade_id": 7_000 + k // 10, "fill_count": None})
+    snaps = [{"timestamp_ms": T0 - 50, "side": s, "price": p, "quantity": 2.0, "last_update_id": T0 - 60}
+             for s, p in (("bid", 99.9), ("ask", 100.2))]
+    return (pl.DataFrame(depth).sort("timestamp_ms", maintain_order=True), pl.DataFrame(snaps),
+            pl.DataFrame(trades))
+
+
+def _kraken_record(root, depth, snaps, trades, gaps, shift=0, jitter=False, where=("kraken", "BTC", "USD")):
+    for table, df in (("depth", depth), ("snapshots", snaps), ("trades", trades)):
+        cut = _cut(df, gaps)
+        if not cut.height:
+            continue
+        ts = pl.col("timestamp_ms") - shift
+        if jitter:                                           # noise per row: one message can split across ms
+            ts = ts + pl.int_range(pl.len()) % 3 - 1
+        folder = root.joinpath(table, *where)
+        folder.mkdir(parents=True, exist_ok=True)
+        cut.with_columns(ts.alias("timestamp_ms")).write_parquet(folder / f"{DAY}.parquet")
+
+
+def _kraken_read(dest, table):
+    return pl.read_parquet(dest / table / "kraken" / "BTC" / "USD" / f"{DAY}.parquet")
+
+
+KEY = ["last_update_id", "side", "price", "quantity"]
+
+
+@pytest.fixture
+def kraken_split(tmp_path):
+    depth, snaps, trades = _kraken_original()
+    _kraken_record(tmp_path / "main", depth, snaps, trades, gaps=[(10, 12)])
+    _kraken_record(tmp_path / "second", depth, snaps, trades, gaps=[(20, 21)], shift=OFFSET, jitter=True)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "kraken.BTCUSD", DAY)
+    return depth, trades, stats, tmp_path / "merged"
+
+
+def test_kraken_the_merge_gives_back_every_row_once(kraken_split):
+    depth, _, stats, dest = kraken_split
+    merged = _kraken_read(dest, "depth")
+    assert merged.select(KEY).sort(KEY).equals(depth.select(KEY).sort(KEY))     # repeats kept, nothing doubled
+    gap = depth.filter((pl.col("timestamp_ms") >= T0 + 10 * 60_000) & (pl.col("timestamp_ms") < T0 + 12 * 60_000))
+    assert merged.filter(pl.col("source") == "second").height == gap.height
+    assert stats["breaks_main"] is None and stats["breaks_merged"] is None      # no chain to break
+
+
+def test_kraken_the_main_recording_is_kept_and_the_clock_put_right(kraken_split):
+    depth, _, stats, dest = kraken_split
+    merged = _kraken_read(dest, "depth")
+    assert stats["clock_offset_ms"] == OFFSET
+    main = merged.filter(pl.col("source") == "main")
+    assert main.select(KEY).sort(KEY).equals(_cut(depth, [(10, 12)]).select(KEY).sort(KEY))
+    assert merged["last_update_id"].is_sorted() and merged["timestamp_ms"].is_sorted()
+    filled = merged.filter(pl.col("source") == "second").select(KEY + ["timestamp_ms"])
+    truth = depth.select(KEY + ["timestamp_ms"]).unique(KEY, keep="first")
+    off = filled.join(truth, on=KEY, suffix="_true").select(
+        (pl.col("timestamp_ms") - pl.col("timestamp_ms_true")).abs().max()).item()
+    assert off <= 3                                                              # put on main's clock, noise left
+
+
+def test_kraken_the_silence_the_second_recording_filled_is_gone(kraken_split):
+    _, _, stats, _ = kraken_split
+    assert stats["silences_main"] == 1 and stats["silences_merged"] == 0
+
+
+def test_kraken_trades_are_matched_by_trade_id(kraken_split):
+    _, trades, stats, dest = kraken_split
+    merged = _kraken_read(dest, "trades")
+    assert merged["trade_id"].sort().equals(trades["trade_id"].sort()) and stats["trades_second"] == 2 * 60
+
+
+def test_a_row_without_an_exchange_time_is_left_out_and_counted(tmp_path):
+    """Its id would be the second machine's own clock, which can't be matched to anything."""
+    depth, snaps, trades = _kraken_original(minutes=5)
+    _kraken_record(tmp_path / "main", depth, snaps, trades, gaps=[(1, 2)])
+    bad = (pl.col("timestamp_ms") >= T0 + 60_000) & (pl.col("timestamp_ms") < T0 + 61_000)   # 1 s of it
+    second = depth.with_columns(pl.when(bad).then(None).otherwise(pl.col("exchange_ts")).alias("exchange_ts"))
+    _kraken_record(tmp_path / "second", second, snaps, trades, gaps=[])
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "kraken.BTCUSD", DAY)
+    assert stats["rows_second_without_time"] == depth.filter(bad).height
+    assert _kraken_read(tmp_path / "merged", "depth").height == depth.height - depth.filter(bad).height
+
+
+def test_a_merged_kraken_day_exports(kraken_split):
+    from crypto_lob_stream.export import export_series
+    depth, _, _, dest = kraken_split
+    export_series(dest, dest / "out", "kraken.BTCUSD", DAY, DAY)
+    ob = pl.read_parquet(dest / "out" / "raw" / "kraken" / "orderbook" / "BTCUSD" / f"{DAY}" / "01.parquet")
+    assert ob.filter(pl.col("event_type") == "update").height == depth.height
+
+
+def test_a_repeat_the_main_recording_lost_comes_back_once(tmp_path):
+    """The same level set to the same size twice in one exchange ms, and the main recording lost only
+    the second message: the second recording's second copy is the one it lacks, so it is added; the
+    first copy, which main has, is not."""
+    depth, snaps, trades = _kraken_original(minutes=5)
+    repeat_ms = T0 + 101 * 100 - 98                            # receive time of message k = 101, the repeat
+    _kraken_record(tmp_path / "main", depth.filter(pl.col("timestamp_ms") != repeat_ms), snaps, trades, gaps=[])
+    _kraken_record(tmp_path / "second", depth, snaps, trades, gaps=[], shift=OFFSET)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "kraken.BTCUSD", DAY)
+    merged = _kraken_read(tmp_path / "merged", "depth")
+    assert merged.select(KEY).sort(KEY).equals(depth.select(KEY).sort(KEY))
+    assert stats["messages_second"] == 1
+
+
+
+def test_coinbase_merges_the_same_way(tmp_path):
+    depth, snaps, trades = _kraken_original(minutes=10)
+    cb = ("coinbase", "BTC-USD")
+    _kraken_record(tmp_path / "main", depth, snaps, trades, gaps=[(3, 4)], where=cb)
+    _kraken_record(tmp_path / "second", depth, snaps, trades, gaps=[(6, 7)], shift=OFFSET, jitter=True, where=cb)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "coinbase.BTCUSD", DAY)
+    merged = pl.read_parquet(tmp_path / "merged" / "depth" / "coinbase" / "BTC-USD" / f"{DAY}.parquet")
+    assert merged.select(KEY).sort(KEY).equals(depth.select(KEY).sort(KEY))
+    assert stats["clock_offset_ms"] == OFFSET and stats["silences_merged"] == 0

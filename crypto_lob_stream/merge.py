@@ -14,13 +14,19 @@ result unchanged:
 
 with a `source` column on every row: "main" or "second".
 
-How (venues whose messages carry the exchange's sequence ids: Binance spot and futures, Bybit
-spot and perpetuals, OKX spot and perpetuals; Coinbase and Kraken have none and are not merged
-here yet):
+How:
 
-  messages      a book message is its update id (last_update_id: Binance and Bybit u, OKX
-                seqId). Every id the main recording has is taken from it; an id only the
-                second has is taken from the second.
+  messages      venues with the exchange's sequence ids (Binance spot and futures, Bybit spot and
+                perpetuals, OKX spot and perpetuals): a book message is its update id
+                (last_update_id: Binance and Bybit u, OKX seqId). Every id the main recording has
+                is taken from it; an id only the second has is taken from the second.
+                Coinbase and Kraken have no ids (their last_update_id is the exchange's message
+                time, in ms), and no per-message checksum is kept, so a book row is matched by
+                what it says: exchange time, side, price and size, the n-th such row in each
+                recording matching the n-th in the other. That doesn't depend on how each
+                machine grouped the rows into messages. A second-recording row with no exchange
+                time (its time didn't parse, so its id is that machine's clock) can't be matched,
+                so it is left out and counted.
   trades        by the exchange's trade id, the same way. A second-recording trade with no id
                 can't be matched, so it is left out and counted.
   snapshots     the main recording's; a second-recording snapshot only inside a stretch where
@@ -30,9 +36,10 @@ here yet):
                 kept between the main recording's messages on either side, so the order the
                 export sorts by is the update ids' order. The offset is reported.
 
-Returns counts: messages and trades from each recording, the clock offset, and the breaks in
-the update-id chain before and after (a break the second recording filled is gone; one both
-recordings share stays, and is reported).
+Returns counts: messages and trades from each recording, the clock offset, the breaks in the
+update-id chain before and after (a break the second recording filled is gone; one both
+recordings share stays, and is reported; None for Coinbase and Kraken, which have no chain), and
+for every venue the silences: stretches over GAP_MS with no book message, before and after.
 
 Needs polars: pip install "crypto-lob-stream[export]".
 """
@@ -84,6 +91,36 @@ def clock_offset_ms(main_depth, second_depth) -> int | None:
     return int(both.select((pl.col("timestamp_ms") - pl.col("timestamp_ms_2")).median()).item())
 
 
+def _row_keys(depth):
+    """Coinbase and Kraken: a key for each book row from what it says (exchange time, side, price,
+    size) and which such row it is in the recording (0 for the first, 1 for a repeat...). Rows with
+    no exchange time get no key."""
+    pl = _pl()
+    what = ["last_update_id", "side", "price", "quantity"]
+    n = pl.int_range(pl.len()).over(what)
+    key = pl.struct(*what, n.alias("_n")).hash()
+    ok = pl.col("exchange_ts").is_not_null() & (pl.col("exchange_ts") > 0)
+    return depth.with_row_index("_r").with_columns(pl.when(ok).then(key).alias("_key")).drop("_r")
+
+
+def _offset_by_rows(main_depth, second_depth) -> int | None:
+    pl = _pl()
+    both = (main_depth.filter(pl.col("_key").is_not_null()).select("_key", "timestamp_ms")
+            .join(second_depth.select("_key", "timestamp_ms"), on="_key", suffix="_2"))
+    if not both.height:
+        return None
+    return int(both.select((pl.col("timestamp_ms") - pl.col("timestamp_ms_2")).median()).item())
+
+
+def silences(depth) -> int:
+    """Stretches of more than GAP_MS with no book message."""
+    pl = _pl()
+    if not depth.height:
+        return 0
+    t = depth.select(pl.col("timestamp_ms").unique().sort())
+    return int(t.select((pl.col("timestamp_ms").diff() > GAP_MS).sum()).item() or 0)
+
+
 def chain_breaks(depth, venue: str) -> int:
     """Places where a message's first id doesn't follow the previous message's last id."""
     pl = _pl()
@@ -113,8 +150,7 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
     pl = _pl()
     series = canonical_series(series)
     venue, symbol = split_series(series)
-    if venue in NO_IDS:
-        raise ValueError(f"{venue} messages carry no sequence ids: merging them isn't supported yet")
+    by_rows = venue in NO_IDS
     main, second, dest = Path(main), Path(second), Path(dest)
     folder = _folder(venue, symbol)
     stats = {"series": series, "day": day.isoformat()}
@@ -122,25 +158,44 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
     # ── book messages ────────────────────────────────────────────────────────────────────────
     md = _read_day(main, "depth", venue, folder, day, DEPTH_COLS)
     sd = _read_day(second, "depth", venue, folder, day, DEPTH_COLS, MARGIN)
-    offset = clock_offset_ms(md, sd)
-    stats["clock_offset_ms"] = offset
-    shift = offset or 0
     d0 = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp() * 1000)
     in_day = (pl.col("timestamp_ms") >= d0) & (pl.col("timestamp_ms") < d0 + 86_400_000)
+    msg = ["last_update_id", "timestamp_ms"] if by_rows else ["last_update_id"]   # what one message is
+    stats["rows_second_without_time"] = 0
+    if by_rows:
+        md = _row_keys(md) if md.height else md
+        sd = _row_keys(sd) if sd.height else sd
+        offset = _offset_by_rows(md, sd) if md.height and sd.height else None
+    else:
+        offset = clock_offset_ms(md, sd)
+    stats["clock_offset_ms"] = offset
+    shift = offset or 0
     if sd.height:
         sd = sd.with_columns(pl.col("timestamp_ms") + shift).filter(in_day)
-    have = set(md["last_update_id"].to_list()) if md.height else set()
-    extra = sd.filter(~pl.col("last_update_id").is_in(list(have))) if sd.height else sd
-    stats["messages_main"] = md["last_update_id"].n_unique() if md.height else 0
-    stats["messages_second"] = extra["last_update_id"].n_unique() if extra.height else 0
-    stats["breaks_main"] = chain_breaks(md, venue)
+    if by_rows:
+        have = set(md["_key"].drop_nulls().to_list()) if md.height else set()
+        if sd.height:
+            stats["rows_second_without_time"] = sd["_key"].null_count()
+            extra = sd.filter(pl.col("_key").is_not_null() & ~pl.col("_key").is_in(list(have)))
+        else:
+            extra = sd
+        md, extra = (x.drop("_key") if "_key" in x.columns else x for x in (md, extra))
+    else:
+        have = set(md["last_update_id"].to_list()) if md.height else set()
+        extra = sd.filter(~pl.col("last_update_id").is_in(list(have))) if sd.height else sd
+    stats["messages_main"] = md.select(msg).n_unique() if md.height else 0
+    stats["messages_second"] = extra.select(msg).n_unique() if extra.height else 0
+    stats["breaks_main"] = None if by_rows else chain_breaks(md, venue)
+    stats["silences_main"] = silences(md)
     parts = [x.with_columns(pl.lit(src).alias("source")) for x, src in ((md, "main"), (extra, "second")) if x.height]
     depth = pl.DataFrame()
     if parts:
         depth = pl.concat(parts, how="diagonal_relaxed").with_row_index("_i")
-        # update-id order; within a message, the rows' own order
-        depth = _between_main(depth.sort(["last_update_id", "_i"])).drop("_i")
-    stats["breaks_merged"] = chain_breaks(depth, venue)
+        # update-id order (exchange time for Coinbase and Kraken); within a message, the rows' own order
+        order = ["last_update_id", "timestamp_ms", "_i"] if by_rows else ["last_update_id", "_i"]
+        depth = _between_main(depth.sort(order)).drop("_i")
+    stats["breaks_merged"] = None if by_rows else chain_breaks(depth, venue)
+    stats["silences_merged"] = silences(depth)
 
     # ── snapshots ────────────────────────────────────────────────────────────────────────────
     ms = _read_day(main, "snapshots", venue, folder, day, SNAP_COLS)
