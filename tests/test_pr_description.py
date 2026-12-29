@@ -79,3 +79,20 @@ def test_the_template_hint_alone_is_not_an_explanation():
     hint_only = GOOD.replace("Runs the tests on Windows too, which found two bugs.\n", "", 1)
     assert "<!--" in TEMPLATE.split("## What and why")[1].split("## Checked")[0]
     assert any("What and why" in p for p in check_pr.problems(hint_only))
+
+
+def _unticked(reason):
+    """GOOD with one box left unticked and the given text after it."""
+    return GOOD.replace("- [x] Output columns, units and file names are unchanged, or the changelog says how they changed",
+                        f"- [ ] Output columns, units and file names are unchanged: {reason}")
+
+
+@pytest.mark.parametrize("reason", ["n/a: docs", "n/a, CI", "n/a: `docs`", "n/a - (none here)", 'n/a: "x"', "N/A: 3"])
+def test_any_reason_after_na_is_enough(reason):
+    """A short reason is still a reason: the old pattern wanted five characters, so 'n/a: docs' failed."""
+    assert check_pr.problems(_unticked(reason)) == []
+
+
+@pytest.mark.parametrize("reason", ["n/a", "n/a.", "n/a..", "n/a: ", "n/a - ;"])
+def test_na_with_no_reason_still_fails(reason):
+    assert any("unticked" in p.lower() for p in check_pr.problems(_unticked(reason)))
