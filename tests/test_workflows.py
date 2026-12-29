@@ -87,3 +87,11 @@ def test_a_release_pr_is_tested_on_macos():
 def test_scorecard_can_be_run_by_hand():
     """A release is a tag, not a push to main, so Scorecard wouldn't see it until the next merge or Monday."""
     assert "workflow_dispatch" in _workflow("scorecard.yml")[True]           # yaml reads "on:" as True
+
+
+def test_dependabot_never_raises_a_minimum_version():
+    """With its default, Dependabot raised tests.in's minimums to the newest versions (#101), which put
+    numpy 2.5 in the Python 3.11 lock, where it does not install. The locks change; the ranges don't."""
+    cfg = yaml.safe_load((WORKFLOWS[0].parent.parent / "dependabot.yml").read_text())
+    pip = {u["directory"]: u.get("versioning-strategy") for u in cfg["updates"] if u["package-ecosystem"] == "pip"}
+    assert pip == {"/": "widen", "/.github/requirements": "lockfile-only"}
