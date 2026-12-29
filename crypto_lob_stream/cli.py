@@ -215,6 +215,9 @@ def main():
                            help="replace a file already there that differs from the published one")
     dl_parser.add_argument("--out", default=None,
                            help="folder (default: ~/.cache/crypto-lob-stream, or $CRYPTO_LOB_STREAM_DATA)")
+    dl_parser.add_argument("--workers", type=int, default=4,
+                           help="files downloaded at once (default 4). A Hugging Face token is used if set "
+                                "(HF_TOKEN or hf auth login): it allows more requests")
 
     # -- check-books subcommand
     cb_parser = subparsers.add_parser(
@@ -303,7 +306,7 @@ def main():
         try:
             root, files, kept = _download(args.exchange, args.asset, args.start, args.end,
                                           [t.strip() for t in args.tables.split(",") if t.strip()], args.out,
-                                          "Goooddy/crypto-lob-stream", "main", args.overwrite)
+                                          "Goooddy/crypto-lob-stream", "main", args.overwrite, args.workers)
         except (ValueError, OSError, ImportError) as e:   # OSError: drive and network errors too
             raise SystemExit(f"download: {e}") from None
         if not files:

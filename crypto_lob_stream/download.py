@@ -14,6 +14,10 @@ Every file is checked against the SHA-256 in that day's published manifest; a fi
 already on disk with the right checksum is not downloaded again, and one that differs
 is never replaced unless you ask. Needs ``pip install crypto-lob-stream[hub]``.
 
+Several files download at once (``workers``, default 4). The dataset is public, so no
+Hugging Face token is needed, but one is used if you have it (``HF_TOKEN``, or a saved
+``hf auth login``): Hugging Face allows signed-in users more requests.
+
 ``reconstruct``, ``export`` and the others read everything in the folder they are
 given, so download into a folder of its own for each piece of work (``dest=``): the
 shared default folder may also hold other days.
@@ -28,6 +32,7 @@ import os
 import shutil
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import warnings
 from datetime import date, datetime, timedelta, timezone
@@ -45,6 +50,7 @@ PER_EXCHANGE = {"connections"}          # stored under asset "ALL", not per coin
 MARKS = ".lob-downloads"                # in dest: one small file per downloaded file, holding its checksum
 LOCK = ".lock"                          # in each staging folder, locked while its download runs
 FOLDER_LOCK = ".lob-downloads.lock"     # in dest: downloads and clear_cache() take turns on it
+WORKERS = 4                             # files downloaded at once
 
 Day = Union[str, date]
 
@@ -160,6 +166,7 @@ def download(
     repo: str = REPO,
     revision: str = "main",
     overwrite: bool = False,
+    workers: int = WORKERS,
 ) -> Path:
     """Download the days ``start`` to ``end`` (UTC, both included) of one series.
 
@@ -173,13 +180,14 @@ def download(
     in a warning. A downloaded file whose checksum doesn't match its manifest raises
     ValueError, and nothing is left at its place. A file already at the place with a
     different checksum (your own recording, compacted there, or an older revision) is
-    never replaced unless ``overwrite=True``: FileExistsError names it.
+    never replaced unless ``overwrite=True``: FileExistsError names it. ``workers`` files
+    download at once.
     """
-    root, _, _ = _download(exchange, asset, start, end, tables, dest, repo, revision, overwrite)
+    root, _, _ = _download(exchange, asset, start, end, tables, dest, repo, revision, overwrite, workers)
     return root
 
 
-def _download(exchange, asset, start, end, tables, dest, repo, revision, overwrite):
+def _download(exchange, asset, start, end, tables, dest, repo, revision, overwrite, workers=WORKERS):
     """download(), also returning the files checked against the manifest in this call, and
     which of them were already there (the right file, so not downloaded again)."""
     tables = _tables(tables)
@@ -199,7 +207,7 @@ def _download(exchange, asset, start, end, tables, dest, repo, revision, overwri
     missing_days, missing_files, checked, kept = [], [], [], []
     try:
         _download_days(exchange, asset, days, tables, root, staging, repo, revision,
-                       missing_days, missing_files, checked, kept, overwrite)
+                       missing_days, missing_files, checked, kept, overwrite, workers)
     finally:
         lock.close()                                            # always: this download no longer holds it
         try:
@@ -215,7 +223,13 @@ def _download(exchange, asset, start, end, tables, dest, repo, revision, overwri
 
 
 def _download_days(exchange, asset, days, tables, root, staging, repo, revision, missing_days, missing_files,
-                   checked, kept, overwrite):
+                   checked, kept, overwrite, workers=WORKERS):
+    """Every file is decided first, in order (already there and right, missing, or to fetch; one
+    already there that differs stops everything before a download starts). The fetches then run
+    on ``workers`` threads, each downloading and checksumming its file into the staging folder;
+    placing them stays in this thread, in order, so the folder lock (between processes) and the
+    marks work as before."""
+    todo = []                                                   # (rel, want, out)
     for day in days:
         sums = _manifest(repo, day, revision, staging)
         if sums is None:
@@ -238,8 +252,15 @@ def _download_days(exchange, asset, days, tables, root, staging, repo, revision,
                     raise FileExistsError(f"{out} is already there and differs from the published file "
                                           f"(your own recording, or an older revision?). Move it away, "
                                           f"or pass overwrite=True to replace it.")
-            got_path = _fetch(repo, f"{PREFIX}/{rel}", revision, staging)
-            got = _sha(got_path)
+            todo.append((rel, want, out))
+
+    def fetch(job):
+        rel, want, _ = job
+        got_path = _fetch(repo, f"{PREFIX}/{rel}", revision, staging)
+        return got_path, _sha(got_path)
+
+    with ThreadPoolExecutor(max(1, int(workers))) as pool:
+        for (rel, want, out), (got_path, got) in zip(todo, pool.map(fetch, todo), strict=True):
             if got != want:
                 got_path.unlink(missing_ok=True)
                 raise ValueError(f"{rel}: checksum {got} does not match the manifest's {want}")
