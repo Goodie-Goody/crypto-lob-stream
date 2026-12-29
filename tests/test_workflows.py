@@ -150,6 +150,26 @@ def _description_check_problems(wf: dict, folder=FOLDER) -> list[str]:
             found.append(f"job {name}: no checkout of main's commit")
     if runs != [CHECK]:
         found.append(f"commands are {runs}, not the check alone")
+    # Above, the ways found so far. Below, what is allowed, so no other way can be missed: the
+    # workflow is exactly a checkout of main's commit and the check, with nothing added anywhere
+    # (path or branch filters, a working directory, env, another action that could change the
+    # script in the workspace before it runs).
+    extra = set(wf) - {"name", True, "on", "permissions", "jobs"}
+    if extra:
+        found.append(f"workflow has {sorted(map(str, extra))}")
+    pr = _triggers(wf).get("pull_request") or {}
+    if set(pr) != {"types"}:
+        found.append(f"pull_request has {sorted(set(pr) - {'types'})}: some pull requests could go unchecked")
+    for name, job in wf["jobs"].items():
+        if set(job) - {"runs-on", "steps", "permissions"}:
+            found.append(f"job {name}: has {sorted(set(job) - {'runs-on', 'steps', 'permissions'})}")
+        steps = job["steps"]
+        checkout_ok = (len(steps) == 2 and set(steps[0]) == {"uses", "with"}
+                       and steps[0]["uses"].startswith("actions/checkout@")
+                       and steps[0]["with"] == {"ref": "${{ github.event.pull_request.base.sha }}",
+                                                "persist-credentials": False})
+        if not (checkout_ok and steps[1] == {"run": CHECK}):
+            found.append(f"job {name}: steps are not exactly the checkout of main's commit, then the check")
     return found
 
 
@@ -183,8 +203,17 @@ def _check_step(wf):
     lambda wf: _triggers(wf).update({"pull_request_target": None}),
     lambda wf: _triggers(wf)["pull_request"].update({"types": ["opened"]}),  # an edit is never checked again
     lambda wf: _job(wf).update({"permissions": {"contents": "write"}}),
+    lambda wf: _triggers(wf)["pull_request"].update({"paths-ignore": ["**"]}),   # no pull request is checked
+    lambda wf: _triggers(wf)["pull_request"].update({"branches": ["nowhere"]}),
+    lambda wf: _check_step(wf).update({"working-directory": "/tmp"}),           # the script isn't there
+    lambda wf: _check_step(wf).update({"env": {"PYTHONPATH": "/tmp/other"}}),   # other code could load first
+    lambda wf: _job(wf)["steps"].insert(1, {"uses": "some/action@0123456789abcdef0123456789abcdef01234567"}),
+    lambda wf: _job(wf)["steps"][0]["with"].update({"repository": "someone/else"}),
+    lambda wf: wf.update({"env": {"X": "1"}}),
 ], ids=["step if", "step continue-on-error", "job if", "job continue-on-error", "step shell", "defaults shell",
-        "command || true", "checkout of the PR", "pull_request_target", "edits not checked", "write access"])
+        "command || true", "checkout of the PR", "pull_request_target", "edits not checked", "write access",
+        "paths-ignore", "branches", "working directory", "step env", "another action first", "another repository",
+        "workflow env"])
 def test_every_way_of_weakening_the_check_is_caught(weaken, tmp_path):
     wf = yaml.safe_load((FOLDER / "pr-description.yml").read_text())
     weaken(wf)
