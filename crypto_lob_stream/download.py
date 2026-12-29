@@ -32,6 +32,7 @@ import os
 import shutil
 import tempfile
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import warnings
@@ -228,8 +229,11 @@ def _download_days(exchange, asset, days, tables, root, staging, repo, revision,
     already there that differs stops everything before a download starts). The fetches then run
     on ``workers`` threads, each downloading and checksumming its file into the staging folder;
     placing them stays in this thread, in order, so the folder lock (between processes) and the
-    marks work as before."""
+    marks work as before. At most 2 x ``workers`` files are fetched ahead of the one being placed,
+    so the staging folder never holds more than that. ``checked`` gets every file in the order
+    asked for, whether it was already there or downloaded."""
     todo = []                                                   # (rel, want, out)
+    ordered = []                                                # every file, in the order asked for
     for day in days:
         sums = _manifest(repo, day, revision, staging)
         if sums is None:
@@ -243,9 +247,9 @@ def _download_days(exchange, asset, days, tables, root, staging, repo, revision,
                 missing_files.append(rel)
                 continue
             out = root / rel
+            ordered.append(out)
             if out.exists():
                 if _sha(out) == want:
-                    checked.append(out)
                     kept.append(out)
                     continue
                 if not overwrite:
@@ -259,8 +263,17 @@ def _download_days(exchange, asset, days, tables, root, staging, repo, revision,
         got_path = _fetch(repo, f"{PREFIX}/{rel}", revision, staging)
         return got_path, _sha(got_path)
 
-    with ThreadPoolExecutor(max(1, int(workers))) as pool:
-        for (rel, want, out), (got_path, got) in zip(todo, pool.map(fetch, todo), strict=True):
+    n = max(1, int(workers))
+    with ThreadPoolExecutor(n) as pool:
+        ahead = deque()
+        jobs = iter(todo)
+        for job in jobs:                                        # start the first 2 x workers
+            ahead.append((job, pool.submit(fetch, job)))
+            if len(ahead) >= 2 * n:
+                break
+        while ahead:
+            (rel, want, out), fut = ahead.popleft()
+            got_path, got = fut.result()
             if got != want:
                 got_path.unlink(missing_ok=True)
                 raise ValueError(f"{rel}: checksum {got} does not match the manifest's {want}")
@@ -278,7 +291,10 @@ def _download_days(exchange, asset, days, tables, root, staging, repo, revision,
                     raise
                 if not placed:                                  # an identical file got there first: not ours
                     mark.unlink(missing_ok=True)
-            checked.append(out)
+            nxt = next(jobs, None)                              # one placed, one more started
+            if nxt is not None:
+                ahead.append((nxt, pool.submit(fetch, nxt)))
+    checked.extend(ordered)                                     # only once every file is verified and placed
 
 
 @contextmanager
@@ -423,6 +439,7 @@ def load(
     dest: Union[str, Path, None] = None,
     repo: str = REPO,
     revision: str = "main",
+    workers: int = WORKERS,
 ) -> pa.Table:
     """One table of one series over ``start`` to ``end``, as a pyarrow Table (downloaded
     first if needed). ``.to_pandas()`` or ``polars.from_arrow()`` turn it into a frame.
@@ -430,10 +447,10 @@ def load(
 
     Only published files, checked against the manifest, are read: a day that wasn't
     published is left out (with a warning) even if a file of yours is at its place. To
-    read your own recordings, read their files directly."""
+    read your own recordings, read their files directly. ``workers`` files download at once."""
     if table not in TABLES:
         raise ValueError(f"unknown table {table!r}; choose from {list(TABLES)}")
-    _, files, _ = _download(exchange, asset, start, end, (table,), dest, repo, revision, False)
+    _, files, _ = _download(exchange, asset, start, end, (table,), dest, repo, revision, False, workers)
     if not files:
         raise FileNotFoundError(f"no published {table} for {exchange} {asset} from {start} to {end or start}")
     parts = [pq.read_table(f) for f in files]
