@@ -4,7 +4,24 @@ from pathlib import Path
 import pytest
 import yaml
 
-WORKFLOWS = sorted((Path(__file__).resolve().parent.parent / ".github" / "workflows").glob("*.yml"))
+FOLDER = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+
+
+def _workflows(folder):
+    """Every file GitHub runs as a workflow: .yml and .yaml alike."""
+    return sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")])
+
+
+WORKFLOWS = _workflows(FOLDER)
+
+
+def _triggers(doc):
+    """The on: section. YAML reads on: as True, but "on": (in quotes) as the string."""
+    return doc.get(True, doc.get("on")) or {}
+
+
+def _uses_pr_target(folder):
+    return [w.name for w in _workflows(folder) if "pull_request_target" in str(_triggers(yaml.safe_load(w.read_text())))]
 
 
 def _write(perms):
@@ -95,3 +112,30 @@ def test_dependabot_never_raises_a_minimum_version():
     cfg = yaml.safe_load((WORKFLOWS[0].parent.parent / "dependabot.yml").read_text())
     pip = {u["directory"]: u.get("versioning-strategy") for u in cfg["updates"] if u["package-ecosystem"] == "pip"}
     assert pip == {"/": "widen", "/.github/requirements": "lockfile-only"}
+
+
+def test_the_description_check_runs_mains_rules_and_only_them():
+    """pull_request_target is blocked in public repositories since 2 December 2026 (the run ends in
+    startup_failure, before any job), so the check uses pull_request. Every checkout in it takes
+    main's commit, so the script and template are never the pull request's own; and this test, run
+    on every pull request, is what a pull request would have to change to weaken the check."""
+    wf = yaml.safe_load((FOLDER / "pr-description.yml").read_text())
+    assert set(_triggers(wf)) == {"pull_request"}
+    assert "edited" in _triggers(wf)["pull_request"]["types"]          # a fixed description is checked again
+    assert _uses_pr_target(FOLDER) == []
+    runs = [st["run"] for job in wf["jobs"].values() for st in job["steps"] if "run" in st]
+    assert runs == ["python3 .github/scripts/check_pr_description.py"]  # the check itself, and only it
+    for job in wf["jobs"].values():
+        assert job.get("permissions", wf.get("permissions")) == {"contents": "read"}
+        checkouts = [st for st in job["steps"] if "actions/checkout" in st.get("uses", "")]
+        assert checkouts
+        for step in checkouts:
+            assert step.get("with", {}).get("ref") == "${{ github.event.pull_request.base.sha }}", step
+
+
+def test_pull_request_target_is_found_however_it_is_written(tmp_path):
+    (tmp_path / "plain.yml").write_text("on:\n  pull_request:\njobs: {}\n")
+    assert _uses_pr_target(tmp_path) == []
+    (tmp_path / "quoted.yml").write_text('"on":\n  pull_request_target:\njobs: {}\n')
+    (tmp_path / "long.yaml").write_text("on: [push, pull_request_target]\njobs: {}\n")
+    assert _uses_pr_target(tmp_path) == ["long.yaml", "quoted.yml"]

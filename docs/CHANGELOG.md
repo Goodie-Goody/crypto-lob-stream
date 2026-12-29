@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **CI:** the pull request description check accepts any reason after `n/a`, however short (`n/a: docs` used to fail), and only ever runs main's copy of its script and template: the step that fell back to the pull request's own copy, needed only until the check was first on main, is gone. A test checks this on every pull request.
 - **CI:** Dependabot no longer raises minimum versions. It widens `pyproject.toml`'s ranges only to let a new version in, and changes only the locks in `.github/requirements`: its default once raised every minimum in `tests.in`, putting numpy 2.5 in the Python 3.11 lock, where it does not install.
 - **Python 3.11 or newer.** Python 3.10 reached its end of life in October 2026, and the fixed versions of some dependencies no longer support it. The package is now tested on every Python it supports, 3.11 to 3.15, where before it was tested on 3.10 and 3.12 only.
 - **CI:** the locked test dependencies were remade for the new Pythons: filelock 4.7.0, with the security fix that needs Python 3.11, numpy 2.5.5 and pyarrow 27.0.0, which have wheels for 3.14 and 3.15. Python 3.11 has a lock of its own, since numpy 2.5 no longer installs there.
