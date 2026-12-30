@@ -710,18 +710,21 @@ def test_a_table_asked_for_twice_is_downloaded_and_counted_once(tmp_path, repo, 
 
 def test_several_files_download_at_once_and_land_in_order(tmp_path, repo, monkeypatch):
     import threading
-    import time
     for d in range(1, 9):
         repo(f"2026-12-0{d}", "trades", [{"timestamp_ms": d}])
     real = dl._fetch
     live, peak, lock = [0], [0], threading.Lock()
+
+    four = threading.Event()
 
     def fetch(repo_id, path, revision, staging):
         if path.endswith(".parquet"):
             with lock:
                 live[0] += 1
                 peak[0] = max(peak[0], live[0])
-            time.sleep(0.05)
+                if live[0] == 4:
+                    four.set()
+            four.wait(10)                          # held until four run at once (10 s at most, then fails)
         try:
             return real(repo_id, path, revision, staging)
         finally:
@@ -834,6 +837,16 @@ def test_an_error_cancels_the_fetches_still_queued(tmp_path, repo, monkeypatch):
             cancelled.set()                        # release the held fetches only once one really is
         return done
     monkeypatch.setattr(Future, "cancel", cancel)
+    third_running = threading.Event()
+    real_unlink = Path.unlink
+
+    def unlink(self, *a, **kw):
+        if "2026-12-01" in str(self) and self.suffix == ".parquet" and "staging" not in self.parts[-1]:
+            # the main thread throws the 1st file away on its bad checksum: by then its worker has
+            # taken the 3rd, so both workers are busy when the cancelling starts
+            assert third_running.wait(10), "the 3rd never started"
+        return real_unlink(self, *a, **kw)
+    monkeypatch.setattr(Path, "unlink", unlink)
 
     def fetch(repo_id, path, revision, staging):
         day = path[-18:-8]
@@ -842,6 +855,8 @@ def test_an_error_cancels_the_fetches_still_queued(tmp_path, repo, monkeypatch):
                 started.append(day)
             if day == "2026-12-02":
                 second_running.set()
+            if day == "2026-12-03":
+                third_running.set()
         if day == "2026-12-01":
             assert second_running.wait(10), "the 2nd never started"
             got = real(repo_id, path, revision, staging)
@@ -853,7 +868,7 @@ def test_an_error_cancels_the_fetches_still_queued(tmp_path, repo, monkeypatch):
     monkeypatch.setattr(dl, "_fetch", fetch)
     with pytest.raises(ValueError, match="checksum"):
         dl.download("binance", "BTCUSDT", "2026-12-01", "2026-12-20", tables="trades", dest=tmp_path / "d", workers=2)
-    assert cancelled.is_set() and "2026-12-04" not in started and len(started) <= 3
+    assert cancelled.is_set() and "2026-12-04" not in started and len(started) == 3
 
 
 def test_a_file_cleared_during_the_download_is_fetched_again(tmp_path, repo, monkeypatch):
