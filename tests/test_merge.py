@@ -503,7 +503,7 @@ def test_the_second_recordings_next_daily_file_is_read_when_its_clock_runs_ahead
     midnight, so it is in its file for the next day."""
     main = [_msg(MID - 60_000 + k * 1000, 100 + k) for k in range(59)]               # main stops at -1 s
     second_today = [{**r, "timestamp_ms": r["timestamp_ms"] + 37} for r in main]
-    second_next = [_msg(MID + 27, 159)]                                               # belongs at MID - 10
+    second_next = [{**_msg(MID + 27, 159), "exchange_ts": MID - 15}]                  # belongs at MID - 10, sent before midnight
     _put(tmp_path / "main", "depth", main)
     _put(tmp_path / "second", "depth", second_today)
     _put(tmp_path / "second", "depth", second_next, day=date(2026, 12, 19))
@@ -568,6 +568,10 @@ def test_trades_and_perpetual_rows_just_across_midnight_count_once(tmp_path):
     stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", DAY)
     assert stats["trades_second"] == 0 and stats["liquidations_second"] == 0
     assert not (tmp_path / "merged" / "trades").exists()
+    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", nxt)
+    for table in ("trades", "liquidations"):                  # counted once, not dropped from both days
+        got = pl.read_parquet(tmp_path / "merged" / table / "binance_futures" / "BTCUSDT" / f"{nxt}.parquet")
+        assert got.height == 1 and got["source"].to_list() == ["main"]
 
 
 def test_ids_are_matched_within_their_epoch_when_the_counter_restarts(tmp_path):
@@ -639,3 +643,141 @@ def test_a_failed_write_leaves_the_old_file_whole(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
     assert out.read_bytes() == before and not list(out.parent.glob(".*.part"))
+
+
+
+def test_an_older_recorders_liquidation_without_order_fields_still_matches(tmp_path):
+    """The main recording's file is from a recorder that didn't write the order fields; the second's
+    has them. The same liquidation must match, and only the one the main lacks is added."""
+    w = ("binance_futures", "BTCUSDT")
+    core = {"exchange": "binance_futures", "asset": "BTCUSDT", "side": "sell", "quantity": 1.0}
+    a = {**core, "timestamp_ms": T0 + 3, "exchange_ts": T0, "price": 100.0}
+    b = {**core, "timestamp_ms": T0 + 60_003, "exchange_ts": T0 + 60_000, "price": 101.0}
+    fields = {"order_type": "LIMIT", "time_in_force": "IOC", "order_status": "FILLED", "avg_price": 100.0,
+              "last_filled_qty": 1.0, "filled_qty_cum": 1.0}
+    _put(tmp_path / "main", "liquidations", [a], where=w)
+    _put(tmp_path / "second", "liquidations", [{**a, **fields}, {**b, **fields, "avg_price": 101.0}], where=w)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", DAY)
+    got = pl.read_parquet(tmp_path / "merged" / "liquidations" / "binance_futures" / "BTCUSDT" / f"{DAY}.parquet")
+    assert sorted(got["price"].to_list()) == [100.0, 101.0] and stats["liquidations_second"] == 1
+
+
+def test_a_perpetual_repeat_just_across_midnight_is_kept_once_in_all(tmp_path):
+    """The exchange sent a liquidation twice, the second time just after midnight (receive time); the
+    main has only the first. Over both days' merges the two copies are there, once each."""
+    w = ("binance_futures", "BTCUSDT")
+    nxt = date(2026, 12, 19)
+    liq = {"exchange": "binance_futures", "asset": "BTCUSDT", "exchange_ts": MID - 20, "side": "sell",
+           "price": 100.0, "quantity": 1.0}
+    _put(tmp_path / "main", "liquidations", [{**liq, "timestamp_ms": MID - 10}], where=w)
+    _put(tmp_path / "second", "liquidations", [{**liq, "timestamp_ms": MID - 10}], where=w)
+    _put(tmp_path / "second", "liquidations", [{**liq, "timestamp_ms": MID + 15}], day=nxt, where=w)
+    total = 0
+    for d in (DAY, nxt):
+        merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", d)
+        f = tmp_path / "merged" / "liquidations" / "binance_futures" / "BTCUSDT" / f"{d}.parquet"
+        total += pl.read_parquet(f).height if f.exists() else 0
+    assert total == 2
+
+
+def test_the_clock_offset_ignores_ids_the_counter_reused(tmp_path):
+    """Main has ids 2,3 then, after a restart of the counter, 1,2,3; the second only the new 1,2,3,
+    its clock 37 ms behind. Matching 2 and 3 to the old epoch would give about -1 s."""
+    w = ("bybit", "BTCUSDT")
+    old = [_msg(T0 + 100 * k, 2 + k) for k in range(2)]
+    new = [_msg(T0 + 1000 + 100 * k, 1 + k) for k in range(3)]
+    _put(tmp_path / "main", "depth", old + new, where=w)
+    _put(tmp_path / "second", "depth", [{**r, "timestamp_ms": r["timestamp_ms"] - OFFSET} for r in new], where=w)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", DAY)
+    assert stats["clock_offset_ms"] == OFFSET and stats["messages_second"] == 0
+
+
+def test_a_repeat_at_the_end_and_a_repeat_stamped_earlier_are_both_repeats(tmp_path):
+    """5, 6, 5: the last 5 is the same message again, not a restart. And a repeat whose receive time
+    is lower (a clock step) doesn't replace the first delivery."""
+    _put(tmp_path / "second", "depth", [_msg(T0 + 100, 5, q=1.0), _msg(T0 + 200, 6), _msg(T0 + 50, 5, q=1.0)])
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    got = _read(tmp_path / "merged", "depth")
+    assert got["last_update_id"].to_list() == [5, 6] and stats["counter_restarts"] == 0
+    assert got.filter(pl.col("last_update_id") == 5)["timestamp_ms"].item() == T0 + 100
+
+
+def test_a_flush_file_saved_late_lands_where_its_rows_belong(tmp_path):
+    """The day's file holds ids 1, 3, 4; a flush file saved late holds 2. Read in receive order, not
+    file order: 1, 2, 3, 4, no restart of the counter, no break."""
+    folder = tmp_path / "main" / "depth" / "binance" / "BTCUSDT"
+    folder.mkdir(parents=True)
+    pl.DataFrame([_msg(T0 + 100, 1), _msg(T0 + 300, 3), _msg(T0 + 400, 4)]).write_parquet(folder / f"{DAY}.parquet")
+    pl.DataFrame([_msg(T0 + 200, 2)]).write_parquet(folder / "2026-12-18-235959.parquet")   # saved late
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    got = _read(tmp_path / "merged", "depth")
+    assert got["last_update_id"].to_list() == [1, 2, 3, 4] and got["timestamp_ms"].is_sorted()
+    assert stats["counter_restarts"] == 0 and stats["breaks_main"] == 0 and stats["messages_main"] == 4
+
+
+def test_epochs_are_matched_by_their_messages_not_their_place(tmp_path):
+    """Main started after a restart of the counter: ids 1, 2. The second has 100, 101 before the
+    restart, then the same 1, 2. Merged: 100, 101 (only the second's), then 1, 2 once."""
+    w = ("bybit", "BTCUSDT")
+    before = [_msg(T0 + 100, 100, first=100), _msg(T0 + 200, 101, first=101)]
+    after = [_msg(T0 + 1000, 1, first=1), _msg(T0 + 1100, 2, first=2)]
+    _put(tmp_path / "main", "depth", after, where=w)
+    _put(tmp_path / "second", "depth", before + after, where=w)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", DAY)
+    got = pl.read_parquet(tmp_path / "merged" / "depth" / "bybit" / "BTCUSDT" / f"{DAY}.parquet")
+    assert got["last_update_id"].to_list() == [100, 101, 1, 2] and stats["messages_second"] == 2
+    assert got["source"].to_list() == ["second", "second", "main", "main"]
+
+
+def test_a_message_at_midnight_goes_to_one_day_whatever_each_days_offset(tmp_path):
+    """The two days measure different offsets (-10 ms, then +10 ms). A message only the second has,
+    sent at midnight by the exchange's clock, goes to one day's file, not both and not neither."""
+    nxt = date(2026, 12, 19)
+    shared_d = [_msg(MID - 600_000 + 100 * k, 1 + k) for k in range(5)]
+    shared_n = [_msg(MID + 600_000 + 100 * k, 100 + k) for k in range(5)]
+    only = {**_msg(MID, 50), "exchange_ts": MID}
+    _put(tmp_path / "main", "depth", shared_d)
+    _put(tmp_path / "main", "depth", shared_n, day=nxt)
+    _put(tmp_path / "second", "depth", [{**r, "timestamp_ms": r["timestamp_ms"] + 10} for r in shared_d] + [only])
+    _put(tmp_path / "second", "depth", [{**r, "timestamp_ms": r["timestamp_ms"] - 10} for r in shared_n], day=nxt)
+    found = 0
+    for d in (DAY, nxt):
+        st = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", d)
+        assert st["clock_offset_ms"] == (-10 if d == DAY else 10)
+        f = tmp_path / "merged" / "depth" / "binance" / "BTCUSDT" / f"{d}.parquet"
+        found += pl.read_parquet(f).filter(pl.col("last_update_id") == 50).height
+    assert found == 1
+
+
+def test_the_first_delivery_is_the_one_that_arrived_first_not_the_lower_time(tmp_path):
+    """Id 5 twice in a row, the second copy stamped earlier (a clock step back): the first stays."""
+    _put(tmp_path / "second", "depth", [_msg(T0 + 100, 5, q=1.0), _msg(T0 + 50, 5, q=2.0), _msg(T0 + 200, 6)])
+    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    got = _read(tmp_path / "merged", "depth")
+    assert got["last_update_id"].to_list() == [5, 6] and got["quantity"].to_list()[0] == 1.0
+
+
+def test_an_epoch_is_matched_on_ids_shared_at_the_same_time_not_on_ids_alone(tmp_path):
+    """After the restart the new 2 and 3 reuse old ids, a second apart and more: the new epoch
+    shares 1 id with main's new epoch at the same time, and 2 with the old one by id alone."""
+    w = ("bybit", "BTCUSDT")
+    old = [_msg(T0 + 100 * k, 2 + k, first=2 + k) for k in range(4)]                       # 2,3,4,5
+    new = [_msg(T0 + 3000 + 100 * k, 1 + k, q=7.0, first=1 + k) for k in range(3)]       # 1,2,3
+    _put(tmp_path / "main", "depth", old + new[:1], where=w)
+    _put(tmp_path / "second", "depth", old + new, where=w)
+    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", DAY)
+    got = pl.read_parquet(tmp_path / "merged" / "depth" / "bybit" / "BTCUSDT" / f"{DAY}.parquet")
+    assert got["last_update_id"].to_list() == [2, 3, 4, 5, 1, 2, 3]
+
+
+def test_two_epochs_alike_in_ids_and_time_are_told_apart_by_their_start(tmp_path):
+    """The counter restarts within half a second, reusing 5 and 6: the second's new epoch shares them
+    with both main epochs within a second. The one starting nearest is it, so the 7 only the second
+    has goes after the new 5 and 6."""
+    w = ("bybit", "BTCUSDT")
+    main = [_msg(T0, 5), _msg(T0 + 10, 6, first=6), _msg(T0 + 500, 5), _msg(T0 + 510, 6, first=6)]
+    _put(tmp_path / "main", "depth", main, where=w)
+    _put(tmp_path / "second", "depth", main + [_msg(T0 + 520, 7, first=7)], where=w)
+    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", DAY)
+    got = pl.read_parquet(tmp_path / "merged" / "depth" / "bybit" / "BTCUSDT" / f"{DAY}.parquet")
+    assert got["last_update_id"].to_list() == [5, 6, 5, 6, 7]
