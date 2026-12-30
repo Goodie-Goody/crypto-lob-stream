@@ -783,8 +783,42 @@ def test_files_come_back_in_the_order_asked_whichever_were_already_there(tmp_pat
 
 
 def test_no_more_than_twice_the_workers_wait_in_staging(tmp_path, repo, monkeypatch):
-    """The first file is slow; the others finish but can't be placed before it. Only 2 x workers are
-    fetched ahead of it, so the staging folder holds at most that many."""
+    """The first file waits until every fetch the window allows has begun (a signal, not a sleep).
+    At every placement, the fetches begun are at most those placed plus 2 x workers, and when the
+    first is placed exactly that many have begun."""
+    import threading
+    for d in range(1, 21):
+        repo(f"2026-12-{d:02d}", "trades", [{"timestamp_ms": d}])
+    real = dl._fetch
+    started, lock, window_full = [], threading.Lock(), threading.Event()
+
+    def fetch(repo_id, path, revision, staging):
+        if path.endswith(".parquet"):
+            with lock:
+                started.append(path)
+                if len(started) == 4:
+                    window_full.set()
+            if path.endswith("2026-12-01.parquet"):
+                assert window_full.wait(10), "the other fetches never started"
+        return real(repo_id, path, revision, staging)
+    monkeypatch.setattr(dl, "_fetch", fetch)
+    seen = []
+    real_place = dl._place_new
+
+    def place(src, out, want):
+        with lock:
+            seen.append(len(started))
+        return real_place(src, out, want)
+    monkeypatch.setattr(dl, "_place_new", place)
+    dl.download("binance", "BTCUSDT", "2026-12-01", "2026-12-20", tables="trades", dest=tmp_path / "d", workers=2)
+    assert len(seen) == 20 and seen[0] == 4
+    assert all(n <= placed + 4 for placed, n in enumerate(seen))       # never more than 2 x 2 ahead
+
+
+def test_an_error_cancels_the_fetches_still_queued(tmp_path, repo, monkeypatch):
+    """Two workers, so four files in the window: the 1st comes back fast with a wrong checksum, the
+    others take a while. When the 1st fails, the 2nd and 3rd are running and the 4th is still
+    queued: it is cancelled, never started."""
     import threading
     import time
     for d in range(1, 21):
@@ -795,20 +829,35 @@ def test_no_more_than_twice_the_workers_wait_in_staging(tmp_path, repo, monkeypa
     def fetch(repo_id, path, revision, staging):
         if path.endswith(".parquet"):
             with lock:
-                started.append(path)
-            if path.endswith("2026-12-01.parquet"):
-                time.sleep(0.3)                                    # the others finish meanwhile
+                started.append(path[-18:-8])
+            if not path.endswith("2026-12-01.parquet"):
+                time.sleep(0.3)
+        got = real(repo_id, path, revision, staging)
+        if path.endswith("2026-12-01.parquet"):
+            got.write_bytes(b"not the published file")
+        return got
+    monkeypatch.setattr(dl, "_fetch", fetch)
+    with pytest.raises(ValueError, match="checksum"):
+        dl.download("binance", "BTCUSDT", "2026-12-01", "2026-12-20", tables="trades", dest=tmp_path / "d", workers=2)
+    assert "2026-12-04" not in started and len(started) == 3
+
+
+def test_a_file_cleared_during_the_download_is_fetched_again(tmp_path, repo, monkeypatch):
+    """1 December was there when the download began; clear_cache() removes it while 2 December is
+    being fetched. It is fetched again, and download() and load() both have it."""
+    for d in (1, 2):
+        repo(f"2026-12-0{d}", "trades", [{"timestamp_ms": d}])
+    dl.download("binance", "BTCUSDT", "2026-12-01", tables="trades", dest=tmp_path / "d")
+    real = dl._fetch
+    cleared = []
+
+    def fetch(repo_id, path, revision, staging):
+        if path.endswith("2026-12-02.parquet") and not cleared:
+            cleared.extend(dl.clear_cache(tmp_path / "d"))
         return real(repo_id, path, revision, staging)
     monkeypatch.setattr(dl, "_fetch", fetch)
-    seen = []
-    real_place = dl._place_new
-
-    def place(src, out, want):
-        seen.append(len(started))                                 # fetches begun when the 1st is placed
-        return real_place(src, out, want)
-    monkeypatch.setattr(dl, "_place_new", place)
-    dl.download("binance", "BTCUSDT", "2026-12-01", "2026-12-20", tables="trades", dest=tmp_path / "d", workers=2)
-    assert seen[0] == 4 and len(seen) == 20                          # 2 x 2 ahead, then one per placed file
+    t = dl.load("trades", "binance", "BTCUSDT", "2026-12-01", "2026-12-02", dest=tmp_path / "d")
+    assert cleared and t.column("timestamp_ms").to_pylist() == [1, 2]
 
 
 def test_load_takes_workers_too(tmp_path, repo, monkeypatch):

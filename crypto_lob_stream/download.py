@@ -230,9 +230,13 @@ def _download_days(exchange, asset, days, tables, root, staging, repo, revision,
     on ``workers`` threads, each downloading and checksumming its file into the staging folder;
     placing them stays in this thread, in order, so the folder lock (between processes) and the
     marks work as before. At most 2 x ``workers`` files are fetched ahead of the one being placed,
-    so the staging folder never holds more than that. ``checked`` gets every file in the order
-    asked for, whether it was already there or downloaded."""
+    so the staging folder never holds more than that; on an error or Ctrl+C the ones still queued
+    are cancelled. The files that were already there are checked again at the end, under the
+    folder lock: a clear_cache() running meanwhile may have removed one, which is then fetched
+    again. ``checked`` gets every file in the order asked for, whether it was already there or
+    downloaded."""
     todo = []                                                   # (rel, want, out)
+    there = []                                                  # (rel, want, out) already right
     ordered = []                                                # every file, in the order asked for
     for day in days:
         sums = _manifest(repo, day, revision, staging)
@@ -250,12 +254,10 @@ def _download_days(exchange, asset, days, tables, root, staging, repo, revision,
             ordered.append(out)
             if out.exists():
                 if _sha(out) == want:
-                    kept.append(out)
+                    there.append((rel, want, out))
                     continue
                 if not overwrite:
-                    raise FileExistsError(f"{out} is already there and differs from the published file "
-                                          f"(your own recording, or an older revision?). Move it away, "
-                                          f"or pass overwrite=True to replace it.")
+                    raise _differs(out)
             todo.append((rel, want, out))
 
     def fetch(job):
@@ -263,38 +265,67 @@ def _download_days(exchange, asset, days, tables, root, staging, repo, revision,
         got_path = _fetch(repo, f"{PREFIX}/{rel}", revision, staging)
         return got_path, _sha(got_path)
 
+    def place(rel, want, out, got_path, got):
+        if got != want:
+            got_path.unlink(missing_ok=True)
+            raise ValueError(f"{rel}: checksum {got} does not match the manifest's {want}")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with _folder_lock(root):                                # mark and place as one step for clear_cache()
+            mark = _mark(root, rel, want)                       # before placing: no untracked file
+            try:
+                if overwrite:
+                    os.replace(got_path, out)
+                    placed = True
+                else:
+                    placed = _place_new(got_path, out, want)
+            except BaseException:
+                mark.unlink(missing_ok=True)
+                raise
+            if not placed:                                      # an identical file got there first: not ours
+                mark.unlink(missing_ok=True)
+
     n = max(1, int(workers))
     with ThreadPoolExecutor(n) as pool:
         ahead = deque()
         jobs = iter(todo)
-        for job in jobs:                                        # start the first 2 x workers
-            ahead.append((job, pool.submit(fetch, job)))
-            if len(ahead) >= 2 * n:
-                break
-        while ahead:
-            (rel, want, out), fut = ahead.popleft()
-            got_path, got = fut.result()
-            if got != want:
-                got_path.unlink(missing_ok=True)
-                raise ValueError(f"{rel}: checksum {got} does not match the manifest's {want}")
-            out.parent.mkdir(parents=True, exist_ok=True)
-            with _folder_lock(root):                            # mark and place as one step for clear_cache()
-                mark = _mark(root, rel, want)                   # before placing: no untracked file
-                try:
-                    if overwrite:
-                        os.replace(got_path, out)
-                        placed = True
-                    else:
-                        placed = _place_new(got_path, out, want)
-                except BaseException:
-                    mark.unlink(missing_ok=True)
-                    raise
-                if not placed:                                  # an identical file got there first: not ours
-                    mark.unlink(missing_ok=True)
-            nxt = next(jobs, None)                              # one placed, one more started
-            if nxt is not None:
-                ahead.append((nxt, pool.submit(fetch, nxt)))
+        try:
+            for job in jobs:                                    # start the first 2 x workers
+                ahead.append((job, pool.submit(fetch, job)))
+                if len(ahead) >= 2 * n:
+                    break
+            while ahead:
+                job, fut = ahead.popleft()
+                place(*job, *fut.result())
+                nxt = next(jobs, None)                          # one placed, one more started
+                if nxt is not None:
+                    ahead.append((nxt, pool.submit(fetch, nxt)))
+        except BaseException:
+            for _, fut in ahead:                                # the queued ones don't start; running ones finish
+                fut.cancel()
+            raise
+
+    # the files that were there: still there and still right, or fetched again
+    again = []
+    if there:
+        with _folder_lock(root):
+            for rel, want, out in there:
+                if not out.exists():
+                    again.append((rel, want, out))
+                elif _sha(out) == want:
+                    kept.append(out)
+                elif not overwrite:
+                    raise _differs(out)
+                else:
+                    again.append((rel, want, out))
+    for job in again:                                           # placed files are checked as they land
+        place(*job, *fetch(job))
     checked.extend(ordered)                                     # only once every file is verified and placed
+
+
+def _differs(out):
+    return FileExistsError(f"{out} is already there and differs from the published file "
+                           f"(your own recording, or an older revision?). Move it away, "
+                           f"or pass overwrite=True to replace it.")
 
 
 @contextmanager
