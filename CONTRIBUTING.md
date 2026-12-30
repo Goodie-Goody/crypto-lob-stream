@@ -17,7 +17,7 @@ Security problems go privately instead: see [SECURITY.md](SECURITY.md).
 4. Run `ruff check .` and `pytest tests/`, and make sure both pass.
 5. Open a pull request and fill in the checklist in the template.
 
-Every pull request is checked by the linter (ruff), the tests (every supported Python, 3.11 to 3.15, and Windows), CodeQL and a review before it is merged.
+Every pull request is checked by the linter (ruff), the tests (every supported Python, 3.11 to 3.15, on Linux and on Windows, and weekly and on release pull requests on macOS), CodeQL and a review before it is merged.
 
 ## What a change needs
 
