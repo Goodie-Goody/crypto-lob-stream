@@ -279,8 +279,9 @@ def _written_before(df, dest, table, venue, folder, day, late_ms, how, key, extr
       early    a copy received before its exchange time by more than late_ms (its recorder's clock
                behind) goes by the day it arrived, which can be any day before its exchange day.
                Each day's merge also writes, under dest/_ahead/written, the rows it took whose
-               exchange time is on a later day (few); every copy of a day is checked against those
-               files of all earlier days, however far the clock was behind
+               exchange time is on a later day (few); every copy of a day with an exchange time on
+               that day or later (two early copies can come on different days) is checked against
+               those files of all earlier days, however far the clock was behind
     Matched the way the table is matched within a day:
       key      the same key (book messages by id and exchange time, trades by trade id; 0 is no id)
       rows     row by row by content, counting occurrences: an earlier day holding a row twice
@@ -306,9 +307,11 @@ def _written_before(df, dest, table, venue, folder, day, late_ms, how, key, extr
         held = [_written(dest, table, venue, folder, d, key, extra, since=since) for d in _span(first, day)]
         held.append(_ahead(dest, "written", table, venue, folder, day, since, d0))
         drop |= _held(late, held, how, key, extra)
-    today = df.filter(usable & (ex >= d0) & (ex < d0 + DAY_MS))
-    if today.height:
-        drop |= _held(today, [_ahead(dest, "written", table, venue, folder, day, d0, d0 + DAY_MS)], how, key, extra)
+    # every copy with an exchange time today or later: an earlier day may have taken one ahead
+    ahead = df.filter(usable & (ex >= d0))
+    if ahead.height:
+        lo, hi = ahead.select(ex.min()).item(), ahead.select(ex.max()).item() + 1
+        drop |= _held(ahead, [_ahead(dest, "written", table, venue, folder, day, lo, hi)], how, key, extra)
     return sorted(drop)
 
 

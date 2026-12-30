@@ -1404,3 +1404,16 @@ def test_a_kraken_row_received_before_its_exchange_day_and_again_later_is_kept_t
     _put(tmp_path / "second", "depth", [row], where=w)
     _put(tmp_path / "second", "depth", [{**row, "timestamp_ms": MID + 12 * 3_600_000}], day=date(2026, 12, 19), where=w)
     assert _merge_span(tmp_path, "kraken.BTCUSD", [DAY, date(2026, 12, 19)], where=w) == ["second", "second"]
+
+
+def test_two_copies_received_early_on_different_days_are_written_once(tmp_path):
+    """Sent at 00:00:30 on the 19th. The main received it at noon on the 16th, the second at noon on
+    the 17th, both clocks behind. The 16th writes the main's; the 17th finds it among what the 16th
+    took ahead: one row across four days."""
+    w = ("bybit", "BTCUSDT")
+    ex = MID + 30_000
+    noon16 = MID - 2 * DAY_MS_T - 12 * 3_600_000
+    _put(tmp_path / "main", "depth", [_msg(noon16, 7, first=7, ex=ex)], day=date(2026, 12, 16), where=w)
+    _put(tmp_path / "second", "depth", [_msg(noon16 + DAY_MS_T, 7, first=7, ex=ex)], day=date(2026, 12, 17), where=w)
+    days = [date(2026, 12, 16), date(2026, 12, 17), DAY, date(2026, 12, 19)]
+    assert _merge_span(tmp_path, "bybit.BTCUSDT", days) == ["main"]
