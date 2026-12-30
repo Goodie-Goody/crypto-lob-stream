@@ -1379,3 +1379,28 @@ def test_kraken_occurrences_line_up_across_days_and_recordings(tmp_path):
     _put(tmp_path / "main", "depth", [{**row, "timestamp_ms": ex + DAY_MS_T + 1}], day=date(2026, 12, 19), where=w)
     found = _merge_span(tmp_path, "kraken.BTCUSD", [DAY, date(2026, 12, 19)], where=w)
     assert len(found) == 2 and found[0] == "second"
+
+
+def test_a_copy_received_two_days_early_is_still_found(tmp_path):
+    """Sent at 00:00:30 on the 19th. The main received it at 23:55 on the 17th (its clock more than
+    a day behind), and the 17th writes it; the second got it at 00:03 on the 20th. The 20th finds
+    the 17th's copy in what that day recorded as taken ahead: one row across four days."""
+    w = ("bybit", "BTCUSDT")
+    ex = MID + 30_000
+    _put(tmp_path / "main", "depth", [_msg(MID - DAY_MS_T - 300_000, 7, first=7, ex=ex)], day=date(2026, 12, 17), where=w)
+    _put(tmp_path / "second", "depth", [_msg(MID + DAY_MS_T + 180_000, 7, first=7, ex=ex)], day=date(2026, 12, 20),
+         where=w)
+    days = [date(2026, 12, 17), DAY, date(2026, 12, 19), date(2026, 12, 20)]
+    assert _merge_span(tmp_path, "bybit.BTCUSDT", days) == ["main"]
+
+
+def test_a_kraken_row_received_before_its_exchange_day_and_again_later_is_kept_twice(tmp_path):
+    """The second received a row at 23:55 on the 18th with an exchange time of 00:00:30 on the 19th,
+    and the same row again at 12:00 on the 19th; the main has neither. Two occurrences: the 18th
+    writes the first, the 19th the second."""
+    w = ("kraken", "BTC", "USD")
+    ex = MID + 30_000
+    row = {**_msg(MID - 300_000, 7, ex=ex), "last_update_id": ex}
+    _put(tmp_path / "second", "depth", [row], where=w)
+    _put(tmp_path / "second", "depth", [{**row, "timestamp_ms": MID + 12 * 3_600_000}], day=date(2026, 12, 19), where=w)
+    assert _merge_span(tmp_path, "kraken.BTCUSD", [DAY, date(2026, 12, 19)], where=w) == ["second", "second"]
