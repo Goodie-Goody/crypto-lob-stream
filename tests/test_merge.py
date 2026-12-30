@@ -485,6 +485,7 @@ def test_merge_days_covers_every_day_of_the_range(tmp_path):
 # ── review fixes: days, repeats, restarts of the counter, order, writing ─────────────────────────────────
 
 MID = int(datetime(2026, 12, 19, tzinfo=timezone.utc).timestamp() * 1000)      # midnight after DAY
+DAY_MS_T = 86_400_000
 
 
 def _put(root, table, rows, day=DAY, where=("binance", "BTCUSDT")):
@@ -1083,9 +1084,12 @@ def test_a_repeat_after_a_clock_step_isnt_taken_as_the_first_delivery_from_an_ov
     pl.DataFrame([_msg(T0 + 100, 5, ex=T0 + 95), _msg(T0 + 200, 6, ex=T0 + 195), repeat]).write_parquet(
         folder / f"{DAY}.parquet")
     pl.DataFrame([repeat]).write_parquet(folder / "2026-12-18-010000.parquet")
-    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    # the second machine, 37 ms behind, got 5 and 6 once each: the offset is measured from the first
+    # deliveries, so taking the repeat as 5's first would make it -13 and 37, not 37
+    _put(tmp_path / "second", "depth", [_msg(T0 + 100 - OFFSET, 5, ex=T0 + 95), _msg(T0 + 200 - OFFSET, 6, ex=T0 + 195)])
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
     got = _read(tmp_path / "merged", "depth")
-    assert got["last_update_id"].to_list() == [5, 6]
+    assert got["last_update_id"].to_list() == [5, 6] and stats["clock_offset_ms"] == OFFSET
     assert got.filter(pl.col("last_update_id") == 5)["timestamp_ms"].item() == T0 + 100
 
 
@@ -1161,16 +1165,44 @@ def test_a_late_main_copy_is_kept_when_nothing_else_has_the_message(tmp_path):
     assert _ids(tmp_path / "merged", w, day=nxt) == [7]
 
 
-def test_a_second_copy_that_arrived_late_is_left_out_and_counted_once(tmp_path):
-    """The second got a message a minute and more late, and the main never: it can't be told from a
-    copy the main has on another day, so it is left out, and counted on the day it arrived."""
+def test_a_message_only_the_second_got_late_is_kept_once_on_the_day_it_arrived(tmp_path):
+    """The second got a message a minute and more late, and the main never: written once, on the
+    day it arrived, and counted as late."""
     nxt = date(2026, 12, 19)
     w = ("bybit", "BTCUSDT")
     _put(tmp_path / "second", "depth", [_msg(MID + 180_000, 7, first=7, ex=MID - 1000)], day=nxt, where=w)
     counts = [merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", d)
               ["rows_second_late"] for d in (DAY, nxt)]
     assert counts == [0, 1]
-    assert not any((tmp_path / "merged" / "depth" / "bybit" / "BTCUSDT" / f"{d}.parquet").exists() for d in (DAY, nxt))
+    assert not (tmp_path / "merged" / "depth" / "bybit" / "BTCUSDT" / f"{DAY}.parquet").exists()
+    assert _ids(tmp_path / "merged", w, day=nxt) == [7]
+
+
+@pytest.mark.parametrize("main_at", ["on time", "late, same day", "late, next day"])
+def test_a_late_second_copy_isnt_added_where_the_main_has_the_message(tmp_path, main_at):
+    """The second got message 7 three minutes late; the main got it on time (on the 18th), late on
+    the 19th, or late on the 20th. One copy across the three days, the main's."""
+    w = ("bybit", "BTCUSDT")
+    ex = MID - 1000
+    _put(tmp_path / "second", "depth", [_msg(MID + 180_000, 7, first=7, ex=ex)], day=date(2026, 12, 19), where=w)
+    recv, d = {"on time": (ex + 100, DAY), "late, same day": (MID + 600_000, date(2026, 12, 19)),
+               "late, next day": (MID + DAY_MS_T + 600_000, date(2026, 12, 20))}[main_at]
+    _put(tmp_path / "main", "depth", [_msg(recv, 7, first=7, ex=ex)], day=d, where=w)
+    found = []
+    for day in (DAY, date(2026, 12, 19), date(2026, 12, 20)):
+        merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", day)
+        f = tmp_path / "merged" / "depth" / "bybit" / "BTCUSDT" / f"{day}.parquet"
+        found += pl.read_parquet(f)["source"].to_list() if f.exists() else []
+    assert found == ["main"]
+
+
+def test_rows_without_exchange_times_keep_arrival_order_when_the_clock_steps_back(tmp_path):
+    """No main row has an exchange time, and the clock stepped back between 1 and 2: 1, 2, 3, no restart."""
+    w = ("bybit", "BTCUSDT")
+    rows = [{**_msg(t, i, first=i), "exchange_ts": None} for t, i in ((T0 + 100, 1), (T0 + 50, 2), (T0 + 200, 3))]
+    _put(tmp_path / "main", "depth", rows, where=w)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", DAY)
+    assert _ids(tmp_path / "merged", w) == [1, 2, 3] and stats["counter_restarts"] == 0
 
 
 def test_a_trade_one_recording_got_late_is_written_once_across_both_days(tmp_path):
