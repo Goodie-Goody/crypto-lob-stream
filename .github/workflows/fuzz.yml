@@ -1,0 +1,48 @@
+name: Fuzz
+
+# The exchange parsers read untrusted input from five websockets. fuzz/fuzz_parsers.py feeds them
+# real messages changed at random (atheris, coverage-guided) and checks that a parser only returns
+# records or raises, and that every record the row check accepts fits its table. Two minutes on a
+# pull request that changes a parser, the row check or the fuzzing; half an hour every week; and by
+# hand (gh workflow run fuzz.yml). A failing input is kept as an artifact to become a test.
+on:
+  pull_request:
+    paths:
+      - crypto_lob_stream/exchanges.py
+      - crypto_lob_stream/rows.py
+      - fuzz/**
+      - .github/workflows/fuzz.yml
+      - .github/requirements/fuzz.txt
+  schedule:
+    - cron: "23 4 * * 3"          # Wednesdays 04:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"     # the Python fuzz.txt and tests.txt are made on
+      - run: pip install --require-hashes -r .github/requirements/tests.txt -r .github/requirements/fuzz.txt
+      - run: pip install --no-deps --no-build-isolation -e .
+      - name: Fuzz the parsers
+        env:
+          SECONDS_TO_RUN: ${{ github.event_name == 'schedule' && '1800' || '120' }}
+        run: |
+          mkdir -p fuzz-crashes
+          python fuzz/fuzz_parsers.py -max_total_time="$SECONDS_TO_RUN" -timeout=10 -rss_limit_mb=2048 \
+            -artifact_prefix=fuzz-crashes/
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes
+          path: fuzz-crashes/
+          retention-days: 30

@@ -19,6 +19,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .exchanges import Exchange, get_exchange
+from .rows import clean_row, row_problem
 from .schemas import (
     BOOK_TICKER_SCHEMA,
     CHECKSUM_SCHEMA,
@@ -307,6 +308,8 @@ class LOBStreamer:
         # one thread for every snapshot write: off the event loop, and in the order received
         self._snapshot_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snapshots")
         self._parse_warned: dict = {}           # exchange -> when bad input was last logged
+        self.rejected_messages: dict = {}       # exchange -> messages its parser could not read
+        self.rejected_records: dict = {}        # exchange -> parsed records unfit to save (rows.row_problem)
 
         self._setup_logging(log_dir)
 
@@ -656,99 +659,33 @@ class LOBStreamer:
     # ── Normalised record dispatch ──────────────────────────────────────────────
 
     def _ingest(self, exchange_name: str, exch: Exchange, record: dict):
+        """Buffer one record that _parse has accepted, as the row rows.clean_row makes of it."""
         rtype = record.get("type")
+        if rtype not in ("trade", "depth", "funding", "liquidation", "open_interest", "book_ticker",
+                         "funding_settlement"):
+            return
         asset = record["asset"]
         key = self._key(exchange_name, asset)
+        clean = clean_row(exchange_name, record)
 
         if rtype == "trade":
-            clean = {
-                "timestamp_ms": record["timestamp_ms"],
-                "exchange_ts":  record.get("exchange_ts"),
-                "exchange":     exchange_name,
-                "asset":        asset,
-                "trade_id":     record["trade_id"],
-                "price":        record["price"],
-                "quantity":     record["quantity"],
-                "buyer_maker":  record["buyer_maker"],
-                "fill_count":   record.get("fill_count"),
-            }
             if self.on_trade:
                 self.on_trade(clean)
             self._trade_buffer[key].append(clean)
-
         elif rtype == "depth":
-            clean = {
-                "timestamp_ms":    record["timestamp_ms"],
-                "exchange_ts":     record.get("exchange_ts"),
-                "exchange":        exchange_name,
-                "asset":           asset,
-                "side":            record["side"],
-                "price":           record["price"],
-                "quantity":        record["quantity"],
-                "first_update_id": record["first_update_id"],
-                "last_update_id":  record["last_update_id"],
-            }
             if self.detect_gaps and exch.has_sequence_ids:
                 self._check_gap(exch, asset, record["first_update_id"], record["last_update_id"])
             if self.on_depth:
                 self.on_depth(clean)
             self._depth_buffer[key].append(clean)
-
         elif rtype == "funding":
-            clean = {
-                "timestamp_ms":     record["timestamp_ms"],
-                "exchange_ts":      record.get("exchange_ts"),
-                "exchange":         exchange_name,
-                "asset":            asset,
-                "mark_price":       record["mark_price"],
-                "funding_rate":     record["funding_rate"],
-                "next_funding_ms":  record["next_funding_ms"],
-            }
             self._funding_buffer[key].append(clean)
-
         elif rtype == "liquidation":
-            clean = {
-                "timestamp_ms": record["timestamp_ms"],
-                "exchange_ts":  record.get("exchange_ts"),
-                "exchange":     exchange_name,
-                "asset":        asset,
-                "side":         record["side"],
-                "price":        record["price"],
-                "quantity":     record["quantity"],
-                "order_type":      record.get("order_type"),
-                "time_in_force":   record.get("time_in_force"),
-                "order_status":    record.get("order_status"),
-                "avg_price":       record.get("avg_price"),
-                "last_filled_qty": record.get("last_filled_qty"),
-                "filled_qty_cum":  record.get("filled_qty_cum"),
-            }
             self._liquidation_buffer[key].append(clean)
-
         elif rtype == "open_interest":
-            clean = {
-                "timestamp_ms":         record["timestamp_ms"],
-                "exchange_ts":          record.get("exchange_ts"),
-                "exchange":             exchange_name,
-                "asset":                asset,
-                "open_interest":        record["open_interest"],
-                "open_interest_value":  record["open_interest_value"],
-            }
             self._open_interest_buffer[key].append(clean)
-
         elif rtype == "book_ticker":
-            clean = {
-                "timestamp_ms": record["timestamp_ms"],
-                "exchange_ts":  record.get("exchange_ts"),
-                "exchange":     exchange_name,
-                "asset":        asset,
-                "update_id":    record["update_id"],
-                "bid_price":    record["bid_price"],
-                "bid_qty":      record["bid_qty"],
-                "ask_price":    record["ask_price"],
-                "ask_qty":      record["ask_qty"],
-            }
             self._book_ticker_buffer[key].append(clean)
-
         elif rtype == "funding_settlement":
             if key not in self._funding_settled_seen:
                 # after a restart: the poll returns the last 10 settlements, already saved
@@ -757,14 +694,7 @@ class LOBStreamer:
             if seen is not None and record["exchange_ts"] <= seen:
                 return
             self._funding_settled_seen[key] = record["exchange_ts"]
-            self._funding_settlement_buffer[key].append({
-                "timestamp_ms": record["timestamp_ms"],
-                "exchange_ts":  record["exchange_ts"],
-                "exchange":     exchange_name,
-                "asset":        asset,
-                "funding_rate": record["funding_rate"],
-                "mark_price":   record.get("mark_price"),
-            })
+            self._funding_settlement_buffer[key].append(clean)
 
     def _last_settlement_saved(self, exchange_name: str, asset: str):
         """The newest settlement time already in the output folder, or None."""
@@ -827,18 +757,35 @@ class LOBStreamer:
         return task
 
     def _parse(self, exch: Exchange, parse, raw) -> list:
-        """Parse one message or reply. A message the parser can't read is skipped and logged
-        (at most once a minute per exchange), never allowed to drop the connection or stop
-        every feed in the process."""
+        """Run one step of reading a message or reply. A message it can't read is skipped, counted
+        in rejected_messages and logged (at most once a minute per exchange), never allowed to drop
+        the connection or stop every feed in the process."""
         try:
             return parse(raw) or []
         except Exception as e:
-            now = time.monotonic()
-            if now - self._parse_warned.get(exch.name, -60.0) >= 60:
-                self._parse_warned[exch.name] = now
-                logger.warning(f"[{exch.name}] Skipped a message that could not be read: "
-                               f"{type(e).__name__}: {e} | {str(raw)[:300]}")
+            self.rejected_messages[exch.name] = self.rejected_messages.get(exch.name, 0) + 1
+            self._warn_bad(exch.name, f"Skipped a message that could not be read: {type(e).__name__}: {e}", raw)
             return []
+
+    def _parse_records(self, exch: Exchange, parse, raw) -> list:
+        """The records a parser makes of one message, without those unfit to save (rows.row_problem:
+        a field missing, the wrong type, not finite, out of range), each counted in rejected_records
+        and logged like a message that can't be read. Only these reach _ingest."""
+        good = []
+        for record in self._parse(exch, parse, raw):
+            problem = row_problem(record)
+            if problem is None:
+                good.append(record)
+                continue
+            self.rejected_records[exch.name] = self.rejected_records.get(exch.name, 0) + 1
+            self._warn_bad(exch.name, f"Skipped a record unfit to save: {problem}", raw)
+        return good
+
+    def _warn_bad(self, exchange: str, what: str, raw):
+        now = time.monotonic()
+        if now - self._parse_warned.get(exchange, -60.0) >= 60:
+            self._parse_warned[exchange] = now
+            logger.warning(f"[{exchange}] {what} | {str(raw)[:300]}")
 
     def _write(self, records, schema, prefix, exchange_name, asset, ts_str) -> bool:
         """Write one file now. True when it was saved."""
@@ -1162,7 +1109,7 @@ class LOBStreamer:
                                 self._snapshot_taken.add(key)
                             continue
 
-                        for record in self._parse(exch, exch.parse_message, raw):
+                        for record in self._parse_records(exch, exch.parse_message, raw):
                             self._ingest(exch.name, exch, record)
 
             except asyncio.CancelledError:
@@ -1243,7 +1190,7 @@ class LOBStreamer:
                             continue
                         if raw.get("event") in ("subscribe", "error"):
                             continue
-                        for record in self._parse(exch, exch.parse_aux_message, raw):
+                        for record in self._parse_records(exch, exch.parse_aux_message, raw):
                             self._ingest(exch.name, exch, record)
 
             except asyncio.CancelledError:
@@ -1281,7 +1228,7 @@ class LOBStreamer:
             logger.error(f"Open interest fetch failed for {exch.name}/{asset}: {e}")
             return
 
-        for record in self._parse(exch, lambda r: exch.parse_open_interest(asset, r), raw):
+        for record in self._parse_records(exch, lambda r: exch.parse_open_interest(asset, r), raw):
             self._ingest(exch.name, exch, record)
 
     async def _poll_open_interest_loop(self, feed: _Feed):
@@ -1314,7 +1261,7 @@ class LOBStreamer:
         except Exception as e:
             logger.error(f"Funding history fetch failed for {exch.name}/{asset}: {e}")
             return
-        records = self._parse(exch, lambda r: exch.parse_funding_history(asset, r), raw)
+        records = self._parse_records(exch, lambda r: exch.parse_funding_history(asset, r), raw)
         for record in sorted(records, key=lambda r: r["exchange_ts"]):
             self._ingest(exch.name, exch, record)
 
