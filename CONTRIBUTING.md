@@ -19,6 +19,21 @@ Security problems go privately instead: see [SECURITY.md](SECURITY.md).
 
 Every pull request is checked by the linter (ruff), the tests (every supported Python, 3.11 to 3.15, and Windows), CodeQL and a review before it is merged.
 
+## How reviews work
+
+Reviews are there to stop serious problems, and they end. So the rule is set in advance:
+
+1. **Before merging**, a pull request gets a review (CodeRabbit runs on every one) and its follow-ups. Anything
+   **Major** is fixed before it merges: data lost or changed, wrong results, or a security problem.
+2. **Minor points and edge cases** found after that are written up as issues and fixed in a later pull request.
+   They don't hold the merge.
+3. **After two review rounds** on the same pull request, it is merged unless something Major is still open.
+4. **Before each release**, the whole change since the last tag gets one review by a second reviewer, Gemini
+   through the Antigravity CLI (or a person), and the real-data checks (checkpoints, memory and run time on every
+   exchange, issue #98) are run again. Anything Major it finds is fixed before the
+   tag; the rest is written up as issues.
+5. Every fix comes with a test that fails without it, whoever found the problem.
+
 ## What a change needs
 
 - Tests pass, and new behaviour has tests.
