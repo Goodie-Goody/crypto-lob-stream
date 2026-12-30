@@ -1329,3 +1329,26 @@ def test_a_late_filled_push_isnt_taken_for_an_earlier_partial_fill(tmp_path):
          day=date(2026, 12, 19), where=w)
     found = _merge_span(tmp_path, "binance_futures.BTCUSDT", [DAY, date(2026, 12, 19)], "liquidations", w)
     assert found == ["main", "second"]
+
+
+def test_a_copy_received_before_its_exchange_time_is_written_once_across_midnight(tmp_path):
+    """Sent at 00:00:30 on the 19th. The main's clock is behind: it received the message at 23:55:00
+    on the 18th, and the 18th writes it. The second got it on time; the 19th finds the main's copy
+    in what the 18th wrote with an exchange time in the 19th: one row."""
+    w = ("bybit", "BTCUSDT")
+    ex = MID + 30_000
+    _put(tmp_path / "main", "depth", [_msg(MID - 300_000, 7, first=7, ex=ex)], where=w)
+    _put(tmp_path / "second", "depth", [_msg(ex + 100, 7, first=7, ex=ex)], day=date(2026, 12, 19), where=w)
+    assert _merge_span(tmp_path, "bybit.BTCUSDT", [DAY, date(2026, 12, 19)]) == ["main"]
+
+
+def test_a_kraken_row_repeated_on_the_next_day_counts_as_another_occurrence(tmp_path):
+    """The second has a Kraken row on time at 12:00 on the 18th, and the same row (same exchange
+    time) again at 12:00 on the 19th, outside the 19th's read of the 18th. It is the recording's
+    second occurrence, not the first again: both are written."""
+    w = ("kraken", "BTC", "USD")
+    ex = T0
+    row = {**_msg(ex + 1, 7, ex=ex), "last_update_id": ex}
+    _put(tmp_path / "second", "depth", [row], where=w)
+    _put(tmp_path / "second", "depth", [{**row, "timestamp_ms": ex + DAY_MS_T}], day=date(2026, 12, 19), where=w)
+    assert _merge_span(tmp_path, "kraken.BTCUSD", [DAY, date(2026, 12, 19)], where=w) == ["second", "second"]

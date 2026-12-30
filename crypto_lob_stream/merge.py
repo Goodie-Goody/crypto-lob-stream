@@ -49,7 +49,8 @@ How:
                 matched across midnight. A late copy, in either recording, belongs to the day it
                 arrived, and isn't written where a merged day from its exchange day to the day
                 before already holds its message, matched as that table is within a day (so merge
-                days in order, as merge_days does). Each message is written once, by the first day
+                days in order, as merge_days does); a copy received before its exchange time by
+                more than LATE_MS goes by the day it arrived too, and the day after checks it. Each message is written once, by the first day
                 to take any copy of it, whatever the lateness. A row with no exchange time goes by
                 the day it arrived.
   snapshots     the main recording's; a second-recording snapshot only inside a stretch where
@@ -265,59 +266,115 @@ def _late(late_ms: int):
     return _has_time() & ~_on_time(late_ms)
 
 
-def _written_before(df, dest, table, venue, folder, day, late_ms, how, key, extra=()) -> list:
-    """Of the late copies in df (a row number _ri; others ignored), the ones whose message a merged
-    day from their exchange time's day to the day before `day` already holds: merging those days
-    first (merge_days goes in order), each message is written once, by the first day to take any
-    copy of it, whatever the lateness. Matched the way the table is matched within a day:
-      key      the same key (book messages by id and exchange time, trades by trade id)
+def _written_before(df, dest, table, venue, folder, day, late_ms, how, key, extra=(), root=None, cols=()) -> list:
+    """Of the copies in df (a row number _ri), the ones an earlier merged day already holds. Merging
+    days in order (merge_days does), each message is written once, by the first day to take any copy
+    of it, whatever the lateness or the clocks. Two cases:
+      late     a copy that arrived after its exchange time by more than late_ms goes by the day it
+               arrived: checked against every merged day from its exchange day to the day before
+      early    a copy received before its exchange time by more than late_ms (its recorder's clock
+               behind) goes by the day it arrived, which can be the day before its exchange day: so
+               every copy of the day is checked against what the day before wrote with an exchange
+               time in this day (a small read)
+    Matched the way the table is matched within a day:
+      key      the same key (book messages by id and exchange time, trades by trade id; 0 is no id)
       rows     row by row by content, counting occurrences: an earlier day holding a row twice
-               accounts for two late copies of it, not every one (Coinbase and Kraken books)
+               accounts for two copies of it, not every one (Coinbase and Kraken books). A row's
+               occurrence counts its own recording's copies received on earlier days, before this
+               day's read (root, cols), so a repeat a day later isn't taken for the first
       content  one to one as _match_rows matches, the newer columns equal or empty (perpetuals)
     """
     pl = _pl()
     if not df.height or "exchange_ts" not in df.columns:
         return []
     ex = pl.col("exchange_ts").cast(pl.Int64)
-    cand = df.filter(_late(late_ms) & pl.all_horizontal([pl.col(k).is_not_null() for k in key]))
-    if how == "key" and "trade_id" in key:
-        cand = cand.filter(pl.col("trade_id").cast(pl.String) != "0")       # 0: no trade id
-    if not cand.height:
-        return []
-    first = datetime.fromtimestamp(cand.select(ex.min()).item() / 1000, timezone.utc).date()
-    held, d = [], first
+    d0 = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp() * 1000)
+    usable = _has_time() & pl.all_horizontal([pl.col(k).is_not_null() for k in key])
+    if "trade_id" in key:
+        usable = usable & (pl.col("trade_id").cast(pl.String) != "0")
+    drop = set()
+    late = df.filter(usable & _late(late_ms))
+    if late.height:
+        first = datetime.fromtimestamp(late.select(ex.min()).item() / 1000, timezone.utc).date()
+        held = [_written(dest, table, venue, folder, d, key, extra) for d in _span(first, day)]
+        drop |= _held(late, held, how, key, extra, root, table, venue, folder, day, cols)
+    today = df.filter(usable & (ex >= d0) & (ex < d0 + DAY_MS))
+    if today.height:
+        held = [_written(dest, table, venue, folder, day - timedelta(days=1), key, extra, since=d0)]
+        drop |= _held(today, held, how, key, extra, root, table, venue, folder, day, cols)
+    return sorted(drop)
+
+
+def _span(first: date, day: date) -> list:
+    out, d = [], first
     while d < day:
-        f = Path(dest) / table / venue / folder / f"{d.isoformat()}.parquet"
-        if f.exists():
-            got = pl.read_parquet(f)
-            cols = [c for c in (*key, *extra) if c in got.columns]
-            if all(k in got.columns for k in key):
-                held.append(got.select(cols))
+        out.append(d)
         d += timedelta(days=1)
+    return out
+
+
+def _written(dest, table, venue, folder, d, key, extra, since=None):
+    """What the merge wrote for day d (key and newer columns), only exchange times from `since` on."""
+    pl = _pl()
+    f = Path(dest) / table / venue / folder / f"{d.isoformat()}.parquet"
+    if not f.exists():
+        return None
+    got = pl.scan_parquet(f)
+    names = got.collect_schema().names()
+    if any(k not in names for k in key):
+        return None
+    if since is not None:
+        got = got.filter(pl.col("exchange_ts").cast(pl.Int64) >= since)
+    return got.select([c for c in (*key, *extra) if c in names]).collect()
+
+
+def _held(cand, held, how, key, extra, root, table, venue, folder, day, cols) -> set:
+    """The _ri of the rows of cand that `held` (frames merged days wrote) already has."""
+    pl = _pl()
+    held = [h for h in held if h is not None and h.height]
     if not held:
-        return []
+        return set()
     held = pl.concat(held, how="diagonal_relaxed").drop_nulls(list(key))
     held = held.with_columns([pl.col(k).cast(cand.schema[k]) for k in key])
     if how == "key":
-        return cand.join(held.select(key).unique(), on=list(key), how="semi")["_ri"].to_list()
-    if how == "rows":                       # each row's occurrence in its own recording (_row_keys)
+        return set(cand.join(held.select(key).unique(), on=list(key), how="semi")["_ri"].to_list())
+    if how == "rows":
+        if root is not None:
+            cand = _earlier_occurrences(cand, root, table, venue, folder, day, cols, key)
         counts = held.group_by(list(key)).agg(pl.len().alias("_c"))
-        return (cand.join(counts, on=list(key), how="inner")
-                .filter(pl.col("_n") < pl.col("_c"))["_ri"].to_list())
-    cols = [c for c in extra if c in cand.columns or c in held.columns]
-    fill = lambda x: x.with_columns([pl.lit(None).alias(c) for c in cols if c not in x.columns])  # noqa: E731
+        return set(cand.join(counts, on=list(key), how="inner").filter(pl.col("_n") < pl.col("_c"))["_ri"].to_list())
+    cols_x = [c for c in extra if c in cand.columns or c in held.columns]
+    fill = lambda x: x.with_columns([pl.lit(None).alias(c) for c in cols_x if c not in x.columns])  # noqa: E731
     pool = {}
-    for row in fill(held).select(*key, *cols).iter_rows():
+    for row in fill(held).select(*key, *cols_x).iter_rows():
         pool.setdefault(row[:len(key)], []).append(row[len(key):])
-    rows = fill(cand).select("_ri", *key, *cols).rows()
     groups = {}
-    for r in rows:
+    for r in fill(cand).select("_ri", *key, *cols_x).rows():
         groups.setdefault(r[1:1 + len(key)], []).append(r)
-    drop = []
+    drop = set()
     for c, rs in groups.items():
         for i in _assign([r[1 + len(key):] for r in rs], pool.get(c, [])):
-            drop.append(rs[i][0])
+            drop.add(rs[i][0])
     return drop
+
+
+def _earlier_occurrences(cand, root, table, venue, folder, day, cols, key):
+    """cand with _n raised by how many copies of each row its own recording received on earlier days,
+    before this day's read began (MARGIN before midnight)."""
+    pl = _pl()
+    start = int((datetime(day.year, day.month, day.day, tzinfo=timezone.utc) - MARGIN).timestamp() * 1000)
+    first = datetime.fromtimestamp(cand["exchange_ts"].cast(pl.Int64).min() / 1000, timezone.utc).date()
+    seen = []
+    for d in _span(first, day):
+        got = _read_day(root, table, venue, folder, d, cols)
+        if got.height and all(k in got.columns for k in key):
+            seen.append(got.filter(pl.col("timestamp_ms") < start).select(key))
+    if not seen:
+        return cand
+    counts = pl.concat(seen, how="vertical_relaxed").group_by(list(key)).agg(pl.len().alias("_e"))
+    counts = counts.with_columns([pl.col(k).cast(cand.schema[k]) for k in key])
+    return (cand.join(counts, on=list(key), how="left")
+            .with_columns((pl.col("_n") + pl.col("_e").fill_null(0)).alias("_n")).drop("_e"))
 
 
 def _match_rows(main_df, second_df, core, extra):
@@ -507,12 +564,12 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
                              f"(recorded before 0.9.0?); the merge needs the exchange's time")
         return df.with_columns(pl.col("timestamp_ms").alias("_recv")) if df.height else df
 
-    def held_before(df, table, late, how, key, extra=()):
-        """df without its late copies whose message an earlier merged day holds; and how many."""
+    def held_before(df, table, late, how, key, extra=(), root=None, cols=()):
+        """df without the copies whose message an earlier merged day holds; and how many."""
         if not df.height:
             return df, 0
         df = df.with_row_index("_ri")
-        drop = _written_before(df, dest, table, venue, folder, day, late, how, key, extra)
+        drop = _written_before(df, dest, table, venue, folder, day, late, how, key, extra, root, cols)
         return df.filter(~pl.col("_ri").is_in(drop)).drop("_ri"), len(drop)
 
     # ── book messages ────────────────────────────────────────────────────────────────────────
@@ -545,8 +602,10 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
         extra = sd.join(have, on=BOOK_KEY, how="anti") if sd.height and have is not None else sd
     md = md.filter(owned) if md.height else md
     book_how, book_key = ("rows", ["last_update_id", "side", "price", "quantity"]) if by_rows else ("key", BOOK_KEY)
-    md, stats["rows_main_late_written_before"] = held_before(md, "depth", LATE_MS, book_how, book_key)
-    extra, stats["rows_second_late_found_elsewhere"] = held_before(extra, "depth", LATE_MS, book_how, book_key)
+    md, stats["rows_main_late_written_before"] = held_before(md, "depth", LATE_MS, book_how, book_key,
+                                                             root=main, cols=DEPTH_COLS)
+    extra, stats["rows_second_late_found_elsewhere"] = held_before(extra, "depth", LATE_MS, book_how, book_key,
+                                                                   root=second, cols=DEPTH_COLS)
     if not by_rows:
         # the exchange's order; a main row with no exchange time stays where it arrived, after the one before it
         if md.height:
