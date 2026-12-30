@@ -480,3 +480,162 @@ def test_merge_days_covers_every_day_of_the_range(tmp_path):
     got = merge_days(tmp_path, tmp_path, tmp_path / "o", ["binance.BTCUSDT", "kraken.BTCUSD"], DAY, DAY + timedelta(days=2))
     assert [(r["series"], r["day"]) for r in got] == [(s, str(DAY + timedelta(days=i))) for i in range(3)
                                                       for s in ("binance.BTCUSDT", "kraken.BTCUSD")]
+
+
+# ── review fixes: days, repeats, restarts of the counter, order, writing ─────────────────────────────────
+
+MID = int(datetime(2026, 12, 19, tzinfo=timezone.utc).timestamp() * 1000)      # midnight after DAY
+
+
+def _put(root, table, rows, day=DAY, where=("binance", "BTCUSDT")):
+    folder = root.joinpath(table, *where)
+    folder.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(rows).write_parquet(folder / f"{day}.parquet")
+
+
+def _msg(t, i, q=1.0, first=None):
+    return {"timestamp_ms": t, "exchange_ts": t - 5, "side": "bid", "price": 100.0, "quantity": q,
+            "first_update_id": i if first is None else first, "last_update_id": i}
+
+
+def test_the_second_recordings_next_daily_file_is_read_when_its_clock_runs_ahead(tmp_path):
+    """The second machine is 37 ms ahead: a message it has at midnight + 27 ms belongs at 10 ms before
+    midnight, so it is in its file for the next day."""
+    main = [_msg(MID - 60_000 + k * 1000, 100 + k) for k in range(59)]               # main stops at -1 s
+    second_today = [{**r, "timestamp_ms": r["timestamp_ms"] + 37} for r in main]
+    second_next = [_msg(MID + 27, 159)]                                               # belongs at MID - 10
+    _put(tmp_path / "main", "depth", main)
+    _put(tmp_path / "second", "depth", second_today)
+    _put(tmp_path / "second", "depth", second_next, day=date(2026, 12, 19))
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    got = _read(tmp_path / "merged", "depth")
+    assert stats["clock_offset_ms"] == -37 and got["last_update_id"].to_list()[-1] == 159
+    assert got.filter(pl.col("last_update_id") == 159)["timestamp_ms"].item() == MID - 10
+
+
+def test_a_row_repeated_in_one_packet_stays_repeated(tmp_path):
+    """Kraken gives every row of a packet one receive time: the same level set twice in one packet is
+    two identical rows in one file, and both are kept. The same rows in a flush file and the day's
+    file still count once."""
+    where = ("kraken", "BTC", "USD")
+    t = T0 + 1000
+    row = {"timestamp_ms": t, "exchange_ts": t - 2, "side": "bid", "price": 100.0, "quantity": 1.0,
+           "first_update_id": t - 2, "last_update_id": t - 2}
+    _put(tmp_path / "main", "depth", [row, row], where=where)
+    flush = tmp_path / "main" / "depth" / "kraken" / "BTC" / "USD" / "2026-12-18-011000.parquet"
+    pl.DataFrame([row, row]).write_parquet(flush)                                    # the same packet again
+    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "kraken.BTCUSD", DAY)
+    got = pl.read_parquet(tmp_path / "merged" / "depth" / "kraken" / "BTC" / "USD" / f"{DAY}.parquet")
+    assert got.height == 2
+
+
+def test_the_second_recordings_times_never_go_back_within_a_gap(tmp_path):
+    """Ids 1-4, 2 and 3 only in the second recording, whose clock stepped back between them."""
+    _put(tmp_path / "main", "depth", [_msg(T0 + 100, 1), _msg(T0 + 200, 4, first=4)])
+    _put(tmp_path / "second", "depth", [_msg(T0 + 100, 1), _msg(T0 + 180, 2), _msg(T0 + 160, 3), _msg(T0 + 200, 4, first=4)])
+    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    got = _read(tmp_path / "merged", "depth")
+    assert got["last_update_id"].to_list() == [1, 2, 3, 4] and got["timestamp_ms"].is_sorted()
+    assert got.sort("timestamp_ms", maintain_order=True)["last_update_id"].to_list() == [1, 2, 3, 4]
+
+
+def test_a_message_the_main_has_just_after_midnight_is_not_taken_again(tmp_path):
+    """No clock difference. The second has id 4 at midnight - 5 ms, the main at midnight + 5 ms:
+    the main's copy is the one, on the next day, and the day before doesn't get it too."""
+    nxt = date(2026, 12, 19)
+    _put(tmp_path / "main", "depth", [_msg(MID - 300 + 100 * k, 1 + k) for k in range(3)])
+    _put(tmp_path / "main", "depth", [_msg(MID + 5, 4), _msg(MID + 100, 5)], day=nxt)
+    _put(tmp_path / "second", "depth", [_msg(MID - 300 + 100 * k, 1 + k) for k in range(3)] + [_msg(MID - 5, 4)])
+    _put(tmp_path / "second", "depth", [_msg(MID + 100, 5)], day=nxt)
+    for d in (DAY, nxt):
+        merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", d)
+    a = pl.read_parquet(tmp_path / "merged" / "depth" / "binance" / "BTCUSDT" / f"{DAY}.parquet")
+    b = pl.read_parquet(tmp_path / "merged" / "depth" / "binance" / "BTCUSDT" / f"{nxt}.parquet")
+    assert a["last_update_id"].to_list() == [1, 2, 3] and b["last_update_id"].to_list() == [4, 5]
+
+
+def test_trades_and_perpetual_rows_just_across_midnight_count_once(tmp_path):
+    w = ("binance_futures", "BTCUSDT")
+    nxt = date(2026, 12, 19)
+    trade = {"timestamp_ms": MID + 5, "exchange_ts": MID, "price": 100.0, "quantity": 1.0, "buyer_maker": True,
+             "trade_id": 9, "fill_count": None}
+    liq = {"timestamp_ms": MID + 5, "exchange_ts": MID, "exchange": "binance_futures", "asset": "BTCUSDT",
+           "side": "sell", "price": 100.0, "quantity": 1.0}
+    _put(tmp_path / "main", "trades", [trade], day=nxt, where=w)
+    _put(tmp_path / "main", "liquidations", [liq], day=nxt, where=w)
+    _put(tmp_path / "second", "trades", [{**trade, "timestamp_ms": MID - 5}], where=w)
+    _put(tmp_path / "second", "liquidations", [{**liq, "timestamp_ms": MID - 5}], where=w)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", DAY)
+    assert stats["trades_second"] == 0 and stats["liquidations_second"] == 0
+    assert not (tmp_path / "merged" / "trades").exists()
+
+
+def test_ids_are_matched_within_their_epoch_when_the_counter_restarts(tmp_path):
+    """Bybit restarted its counter: main has 2,3,4,5 then 1 (a new epoch); the second also has the new
+    epoch's 2, with another size. It is a different message from the old 2: kept, after the new 1."""
+    w = ("bybit", "BTCUSDT")
+    old = [_msg(T0 + 100 * k, 2 + k, first=2 + k) for k in range(4)]                       # 2,3,4,5
+    new1 = _msg(T0 + 1000, 1, first=1)
+    new2 = _msg(T0 + 1100, 2, q=7.0, first=2)
+    _put(tmp_path / "main", "depth", old + [new1], where=w)
+    _put(tmp_path / "second", "depth", old + [new1, new2], where=w)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", DAY)
+    got = pl.read_parquet(tmp_path / "merged" / "depth" / "bybit" / "BTCUSDT" / f"{DAY}.parquet")
+    assert got["last_update_id"].to_list() == [2, 3, 4, 5, 1, 2]
+    assert got["quantity"].to_list()[-1] == 7.0 and stats["messages_second"] == 1
+    assert stats["counter_restarts"] == 1 and stats["breaks_merged"] == 0 and got["timestamp_ms"].is_sorted()
+
+
+def test_a_message_or_trade_delivered_twice_in_one_recording_is_kept_once(tmp_path):
+    """Main empty; the second has depth id 5 and trade 70 twice each, at different receive times.
+    A late redelivery (id 5 again after 6) isn't a restart of the counter either."""
+    trade = {"timestamp_ms": T0, "exchange_ts": T0 - 1, "price": 100.0, "quantity": 1.0, "buyer_maker": True,
+             "trade_id": 70, "fill_count": None}
+    _put(tmp_path / "second", "depth", [_msg(T0, 5), _msg(T0 + 30, 5), _msg(T0 + 100, 6), _msg(T0 + 150, 5),
+                                        _msg(T0 + 200, 7)])
+    _put(tmp_path / "second", "trades", [trade, {**trade, "timestamp_ms": T0 + 40}])
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    got = _read(tmp_path / "merged", "depth")
+    assert got["last_update_id"].to_list() == [5, 6, 7] and got["timestamp_ms"].to_list()[0] == T0
+    assert _read(tmp_path / "merged", "trades").height == 1 and stats["counter_restarts"] == 0
+
+
+def test_liquidations_with_the_same_price_and_size_differ_by_their_order_fields(tmp_path):
+    """Two pushes alike in time, side, price and size, one partly filled, one filled. The main lost the
+    first: the second's first is the one added, not a second copy of the filled one."""
+    w = ("binance_futures", "BTCUSDT")
+    base = {"exchange_ts": T0, "exchange": "binance_futures", "asset": "BTCUSDT", "side": "sell", "price": 100.0,
+            "quantity": 1.0, "order_type": "LIMIT", "time_in_force": "IOC", "avg_price": 100.0}
+    part = {**base, "timestamp_ms": T0 + 3, "order_status": "PARTIALLY_FILLED", "last_filled_qty": 0.4, "filled_qty_cum": 0.4}
+    full = {**base, "timestamp_ms": T0 + 4, "order_status": "FILLED", "last_filled_qty": 0.6, "filled_qty_cum": 1.0}
+    _put(tmp_path / "main", "liquidations", [full], where=w)
+    _put(tmp_path / "second", "liquidations", [part, full], where=w)
+    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", DAY)
+    got = pl.read_parquet(tmp_path / "merged" / "liquidations" / "binance_futures" / "BTCUSDT" / f"{DAY}.parquet")
+    assert sorted(got["order_status"].to_list()) == ["FILLED", "PARTIALLY_FILLED"]
+
+
+def test_an_empty_result_removes_an_earlier_merges_file(tmp_path):
+    _put(tmp_path / "main", "depth", [_msg(T0, 1)])
+    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    out = tmp_path / "merged" / "depth" / "binance" / "BTCUSDT" / f"{DAY}.parquet"
+    assert out.exists()
+    merge_series(tmp_path / "none", tmp_path / "none2", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    assert not out.exists()
+
+
+def test_a_failed_write_leaves_the_old_file_whole(tmp_path, monkeypatch):
+    _put(tmp_path / "main", "depth", [_msg(T0, 1)])
+    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    out = tmp_path / "merged" / "depth" / "binance" / "BTCUSDT" / f"{DAY}.parquet"
+    before = out.read_bytes()
+    _put(tmp_path / "main", "depth", [_msg(T0, 1), _msg(T0 + 100, 2)])
+
+    def broken(self, file, **kw):
+        Path(file).write_bytes(b"PAR1 half")                 # cut off part-way, as when the disk fills
+        raise OSError("no space left on device")
+    from pathlib import Path
+    monkeypatch.setattr(pl.DataFrame, "write_parquet", broken)
+    with pytest.raises(OSError):
+        merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    assert out.read_bytes() == before and not list(out.parent.glob(".*.part"))
