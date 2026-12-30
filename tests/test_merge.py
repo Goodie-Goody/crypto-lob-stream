@@ -2,7 +2,8 @@
 message is there once. Proven the way a merge can be proven before real overlaps exist: one
 recording is split into two copies with different stretches cut out, the second on a clock that
 runs behind, and the merge must give the original back."""
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -1178,10 +1179,11 @@ def test_a_message_only_the_second_got_late_is_kept_once_on_the_day_it_arrived(t
     assert _ids(tmp_path / "merged", w, day=nxt) == [7]
 
 
-@pytest.mark.parametrize("main_at", ["on time", "late, same day", "late, next day"])
-def test_a_late_second_copy_isnt_added_where_the_main_has_the_message(tmp_path, main_at):
-    """The second got message 7 three minutes late; the main got it on time (on the 18th), late on
-    the 19th, or late on the 20th. One copy across the three days, the main's."""
+@pytest.mark.parametrize("main_at, kept", [("on time", "main"), ("late, same day", "main"), ("late, next day", "second")])
+def test_a_late_second_copy_isnt_added_where_the_main_has_the_message(tmp_path, main_at, kept):
+    """The second got message 7 three minutes late, on the 19th; the main got it on time (on the
+    18th), late on the 19th, or late on the 20th. One copy across the three days: the main's where
+    the same day or an earlier one has it, else the first day's to take a copy."""
     w = ("bybit", "BTCUSDT")
     ex = MID - 1000
     _put(tmp_path / "second", "depth", [_msg(MID + 180_000, 7, first=7, ex=ex)], day=date(2026, 12, 19), where=w)
@@ -1193,7 +1195,7 @@ def test_a_late_second_copy_isnt_added_where_the_main_has_the_message(tmp_path, 
         merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", day)
         f = tmp_path / "merged" / "depth" / "bybit" / "BTCUSDT" / f"{day}.parquet"
         found += pl.read_parquet(f)["source"].to_list() if f.exists() else []
-    assert found == ["main"]
+    assert found == [kept]
 
 
 def test_rows_without_exchange_times_keep_arrival_order_when_the_clock_steps_back(tmp_path):
@@ -1235,3 +1237,95 @@ def test_a_settlement_received_either_side_of_midnight_is_written_once(tmp_path,
         f = tmp_path / "merged" / "funding_settlements" / "binance_futures" / "BTCUSDT" / f"{d}.parquet"
         total += pl.read_parquet(f).height if f.exists() else 0
     assert total == 1
+
+
+# ── review round 7: late copies against what earlier merged days hold ───────────────────────────────
+
+def _merge_span(tmp_path, series, days, table="depth", where=("bybit", "BTCUSDT")):
+    found = []
+    for d in days:
+        merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", series, d)
+        f = tmp_path / "merged" / table / Path(*where) / f"{d}.parquet"
+        found += pl.read_parquet(f)["source"].to_list() if f.exists() else []
+    return found
+
+
+def test_two_late_copies_days_apart_are_written_once(tmp_path):
+    """Sent at 23:59:59 on the 18th; the second got it at 00:03 on the 19th, the main at 00:03 on the
+    21st, both late. The 19th writes the second's copy; the 21st finds it there: one row."""
+    w = ("bybit", "BTCUSDT")
+    ex = MID - 1000
+    _put(tmp_path / "second", "depth", [_msg(MID + 180_000, 7, first=7, ex=ex)], day=date(2026, 12, 19), where=w)
+    _put(tmp_path / "main", "depth", [_msg(MID + 2 * DAY_MS_T + 180_000, 7, first=7, ex=ex)], day=date(2026, 12, 21),
+         where=w)
+    days = [DAY + timedelta(days=k) for k in range(4)]
+    assert _merge_span(tmp_path, "bybit.BTCUSDT", days) == ["second"]
+
+
+def test_a_redelivery_just_after_midnight_is_written_once(tmp_path):
+    """The main got a message on time at 23:57:50 and again at 00:00:30: the 18th keeps the first,
+    the 19th finds it there."""
+    w = ("bybit", "BTCUSDT")
+    ex = MID - 130_100
+    _put(tmp_path / "main", "depth", [_msg(MID - 130_000, 7, first=7, ex=ex)], where=w)
+    _put(tmp_path / "main", "depth", [_msg(MID + 30_000, 7, first=7, ex=ex)], day=date(2026, 12, 19), where=w)
+    assert _merge_span(tmp_path, "bybit.BTCUSDT", [DAY, date(2026, 12, 19)]) == ["main"]
+
+
+def test_identical_kraken_rows_a_minute_apart_are_both_kept(tmp_path):
+    """Main empty; the second has the same row twice, on time and 61 s later: both are written."""
+    w = ("kraken", "BTC", "USD")
+    row = {**_msg(T0 + 1, 7, ex=T0), "last_update_id": T0}
+    _put(tmp_path / "second", "depth", [row, {**row, "timestamp_ms": T0 + 61_001}], where=w)
+    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "kraken.BTCUSD", DAY)
+    assert pl.read_parquet(tmp_path / "merged" / "depth" / Path(*w) / f"{DAY}.parquet").height == 2
+
+
+def test_an_earlier_day_holding_a_row_once_accounts_for_one_late_copy_only(tmp_path):
+    """Kraken: the 18th holds a row once; on the 19th the second has two late copies of it. One is
+    the copy the 18th holds; the other is another occurrence, and is written."""
+    w = ("kraken", "BTC", "USD")
+    ex = MID - 1000
+    row = {**_msg(ex + 100, 7, ex=ex), "last_update_id": ex}
+    _put(tmp_path / "main", "depth", [row], where=w)
+    late = [{**row, "timestamp_ms": MID + 180_000}, {**row, "timestamp_ms": MID + 180_000}]
+    _put(tmp_path / "second", "depth", late, day=date(2026, 12, 19), where=w)
+    assert _merge_span(tmp_path, "kraken.BTCUSD", [DAY, date(2026, 12, 19)], where=w) == ["main", "second"]
+
+
+def test_trades_with_id_zero_are_kept_apart_and_never_matched(tmp_path):
+    """Coinbase and Kraken record 0 for no trade id: two main trades with 0 are both kept; a second
+    trade with 0 is left out and counted, not taken for a main one."""
+    w = ("kraken", "BTC", "USD")
+    t = {"exchange_ts": T0, "price": 100.0, "quantity": 1.0, "side": "buy", "trade_id": 0}
+    _put(tmp_path / "main", "trades", [{**t, "timestamp_ms": T0 + 5}, {**t, "price": 101.0, "timestamp_ms": T0 + 6}],
+         where=w)
+    _put(tmp_path / "second", "trades", [{**t, "price": 102.0, "timestamp_ms": T0 + 5}], where=w)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "kraken.BTCUSD", DAY)
+    got = pl.read_parquet(tmp_path / "merged" / "trades" / Path(*w) / f"{DAY}.parquet")
+    assert got["price"].to_list() == [100.0, 101.0] and stats["trades_second_without_id"] == 1
+
+
+def test_a_second_trade_with_an_id_but_no_exchange_time_is_kept(tmp_path):
+    """Main empty; the second has a trade with an id and no exchange time: written, by the day it arrived."""
+    w = ("kraken", "BTC", "USD")
+    _put(tmp_path / "second", "trades", [{"exchange_ts": None, "price": 100.0, "quantity": 1.0, "side": "buy",
+                                         "trade_id": 55, "timestamp_ms": T0 + 5}], where=w)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "kraken.BTCUSD", DAY)
+    assert stats["trades_second"] == 1
+
+
+def test_a_late_filled_push_isnt_taken_for_an_earlier_partial_fill(tmp_path):
+    """The 18th holds a PARTIALLY_FILLED liquidation; on the 19th the second has a FILLED push, alike
+    otherwise, a minute and more late: a different push, written."""
+    w = ("binance_futures", "BTCUSDT")
+    ex = MID - 1000
+    core = {"exchange": "binance_futures", "asset": "BTCUSDT", "exchange_ts": ex, "side": "sell", "price": 100.0,
+            "quantity": 1.0, "time_in_force": "IOC", "avg_price": 100.0, "last_filled_qty": 1.0, "filled_qty_cum": 1.0,
+            "order_type": "LIMIT"}
+    _put(tmp_path / "main", "liquidations", [{**core, "order_status": "PARTIALLY_FILLED", "timestamp_ms": ex + 50}],
+         where=w)
+    _put(tmp_path / "second", "liquidations", [{**core, "order_status": "FILLED", "timestamp_ms": MID + 180_000}],
+         day=date(2026, 12, 19), where=w)
+    found = _merge_span(tmp_path, "binance_futures.BTCUSDT", [DAY, date(2026, 12, 19)], "liquidations", w)
+    assert found == ["main", "second"]
