@@ -1417,3 +1417,83 @@ def test_two_copies_received_early_on_different_days_are_written_once(tmp_path):
     _put(tmp_path / "second", "depth", [_msg(noon16 + DAY_MS_T, 7, first=7, ex=ex)], day=date(2026, 12, 17), where=w)
     days = [date(2026, 12, 16), date(2026, 12, 17), DAY, date(2026, 12, 19)]
     assert _merge_span(tmp_path, "bybit.BTCUSDT", days) == ["main"]
+
+
+def _kraken_row(ex, recv, q=0.1):
+    return {**_msg(recv, 7, q=q, ex=ex), "last_update_id": ex}
+
+
+def _rows_across(tmp_path, series, days, table="depth", where=("kraken", "BTC", "USD")):
+    out = []
+    for d in days:
+        merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", series, d)
+        f = tmp_path / "merged" / table / Path(*where) / f"{d}.parquet"
+        if f.exists():
+            out.append(pl.read_parquet(f))
+    return pl.concat(out, how="diagonal_relaxed") if out else pl.DataFrame()
+
+
+def test_a_settlement_received_two_days_before_its_payment_is_kept_once(tmp_path):
+    """Paid at noon on the 20th, fetched at noon on the 18th by a recorder whose clock was behind: it
+    goes by the day it arrived, and the 20th finds it there: one row across the three days."""
+    w = ("binance_futures", "BTCUSDT")
+    noon20 = MID + DAY_MS_T + 12 * 3_600_000
+    s = {"exchange_ts": noon20, "exchange": "binance_futures", "asset": "BTCUSDT", "funding_rate": 1e-4,
+         "mark_price": 100.0, "timestamp_ms": noon20 - 2 * DAY_MS_T}
+    _put(tmp_path / "main", "funding_settlements", [s], where=w)
+    got = _rows_across(tmp_path, "binance_futures.BTCUSDT", [DAY, date(2026, 12, 19), date(2026, 12, 20)],
+                       "funding_settlements", w)
+    assert got.height == 1
+
+
+def test_a_row_written_early_is_counted_once_when_late_copies_look_back_further(tmp_path):
+    """Kraken row R, exchange time 00:00:30 on the 20th: the main got it at 23:55 on the 19th, written
+    there. On the 21st the second has R twice, late, and a late row A from the 18th that makes the
+    lookup reach back to the 18th. The 19th's R is one occurrence, so one of the 21st's is written:
+    R twice in all."""
+    w = ("kraken", "BTC", "USD")
+    ex_r = MID + DAY_MS_T + 30_000
+    _put(tmp_path / "main", "depth", [_kraken_row(ex_r, ex_r - 335_000)], day=date(2026, 12, 19), where=w)
+    late = [_kraken_row(ex_r, MID + 2 * DAY_MS_T + 600_000), _kraken_row(ex_r, MID + 2 * DAY_MS_T + 600_000),
+            {**_kraken_row(MID - 1000, MID + 2 * DAY_MS_T + 700_000, q=0.2), "last_update_id": MID - 1000}]
+    _put(tmp_path / "second", "depth", late, day=date(2026, 12, 21), where=w)
+    days = [DAY, date(2026, 12, 19), date(2026, 12, 20), date(2026, 12, 21)]
+    got = _rows_across(tmp_path, "kraken.BTCUSD", days)
+    assert got.filter(pl.col("last_update_id") == ex_r).height == 2
+
+
+@pytest.mark.parametrize("with_a", [False, True])
+def test_earlier_copies_are_counted_once_whichever_way_they_are_read(tmp_path, with_a):
+    """CodeRabbit's case, 18 to 21 December: both recordings got Kraken row B on the 19th (exchange
+    time on the 20th) and again on the 21st; only the second also got A on the 21st with an exchange
+    time on the 18th, which makes its earlier copies be read two ways. B twice in all, either way."""
+    w = ("kraken", "BTC", "USD")
+    ex_b = MID + DAY_MS_T + 30_000
+    for root in ("main", "second"):
+        _put(tmp_path / root, "depth", [_kraken_row(ex_b, ex_b - 3_600_000)], day=date(2026, 12, 19), where=w)
+    day21 = [_kraken_row(ex_b, MID + 2 * DAY_MS_T + 600_000)]
+    _put(tmp_path / "main", "depth", day21, day=date(2026, 12, 21), where=w)
+    a = [{**_kraken_row(MID - 1000, MID + 2 * DAY_MS_T + 700_000, q=0.2), "last_update_id": MID - 1000}] if with_a else []
+    _put(tmp_path / "second", "depth", day21 + a, day=date(2026, 12, 21), where=w)
+    days = [DAY, date(2026, 12, 19), date(2026, 12, 20), date(2026, 12, 21)]
+    got = _rows_across(tmp_path, "kraken.BTCUSD", days)
+    assert got.filter(pl.col("last_update_id") == ex_b).height == 2
+
+
+def test_the_exchanges_order_survives_export(tmp_path):
+    """The clock-step day, merged (1, 2, 3, 4 in the exchange's order, receive times 100, 200, 150,
+    300) and then exported: the book rows keep 1, 2, 3, 4, and the receive times stay as recorded."""
+    from crypto_lob_stream.export import export_series
+    folder = tmp_path / "main" / "depth" / "binance" / "BTCUSDT"
+    folder.mkdir(parents=True)
+    rows = [_msg(T0 + 100, 1, ex=T0 + 95), _msg(T0 + 200, 2, ex=T0 + 195), _msg(T0 + 150, 3, ex=T0 + 295),
+            _msg(T0 + 300, 4, ex=T0 + 395)]
+    pl.DataFrame(rows).write_parquet(folder / f"{DAY}.parquet")
+    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    assert pl.read_parquet(tmp_path / "merged" / "depth" / "binance" / "BTCUSDT" / f"{DAY}.parquet")[
+        "timestamp_ms"].to_list() == [T0 + 100, T0 + 200, T0 + 150, T0 + 300]
+    export_series(tmp_path / "merged", tmp_path / "out", "binance.BTCUSDT", DAY, DAY)
+    book = pl.concat([pl.read_parquet(f) for f in sorted((tmp_path / "out").rglob("*.parquet"))
+                      if "trades" not in f.parts], how="diagonal_relaxed")
+    updates = book.filter(pl.col("event_type") == "update")
+    assert updates["final_update_id"].to_list() == [1, 2, 3, 4]

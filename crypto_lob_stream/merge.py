@@ -238,9 +238,13 @@ def _after(table: str) -> timedelta:
 
 
 def _on_time(late_ms: int):
-    """The copy arrived within late_ms of the exchange's time (by its own machine's clock, _recv)."""
+    """The copy arrived at most late_ms after the exchange's time and at most LATE_MS before it (by its
+    own machine's clock, _recv). Earlier than that is a clock behind, however long late_ms is (four
+    days for settled funding): such a copy goes by the day it arrived and the side files under
+    dest/_ahead, since the exchange day's read starts only MARGIN before midnight."""
     pl = _pl()
-    return _has_time() & ((pl.col("_recv") - pl.col("exchange_ts")).abs() <= late_ms)
+    gap = pl.col("_recv") - pl.col("exchange_ts")
+    return _has_time() & (gap >= -LATE_MS) & (gap <= late_ms)
 
 
 def _in(t, d0: int):
@@ -305,7 +309,8 @@ def _written_before(df, dest, table, venue, folder, day, late_ms, how, key, extr
         since = late.select(ex.min()).item()
         first = datetime.fromtimestamp(since / 1000, timezone.utc).date()
         held = [_written(dest, table, venue, folder, d, key, extra, since=since) for d in _span(first, day)]
-        held.append(_ahead(dest, "written", table, venue, folder, day, since, d0))
+        # the ordinary outputs read above cover first onwards; the side files, only the days before it
+        held.append(_ahead(dest, "written", table, venue, folder, first, since, d0))
         drop |= _held(late, held, how, key, extra)
     # every copy with an exchange time today or later: an earlier day may have taken one ahead
     ahead = df.filter(usable & (ex >= d0))
@@ -316,8 +321,8 @@ def _written_before(df, dest, table, venue, folder, day, late_ms, how, key, extr
 
 
 def _ahead(dest, kind, table, venue, folder, day, lo, hi):
-    """What earlier days' merges recorded under dest/_ahead/<kind> (rows with an exchange time after
-    their own day), exchange times in [lo, hi); None if there is none."""
+    """What the merges of days before `day` recorded under dest/_ahead/<kind> (rows with an exchange
+    time after their own day), exchange times in [lo, hi); None if there is none."""
     pl = _pl()
     root = Path(dest) / "_ahead" / kind / table / venue / folder
     files = sorted(f for f in root.glob("*.parquet") if f.stem < day.isoformat()) if root.is_dir() else []
@@ -396,13 +401,14 @@ def _earlier_occurrences(depth, root, dest, rec, venue, folder, day):
     ex = pl.col("exchange_ts").cast(pl.Int64)
     seen = []
     late = depth.filter(_late(LATE_MS) & (ex < d0))
+    first = day                                       # the raw scan reads first onwards, the side files before
     if late.height:
         first = datetime.fromtimestamp(late.select(ex.min()).item() / 1000, timezone.utc).date()
         for d in _span(first, day):
             got = _read_day(root, "depth", venue, folder, d, DEPTH_COLS)
             if got.height and all(k in got.columns for k in key):
                 seen.append(got.filter(pl.col("timestamp_ms") < start).select(key))
-    early = _ahead(dest, "received", "depth", venue, folder, day, -(2**62), 2**62)
+    early = _ahead(dest, "received", "depth", venue, folder, first, -(2**62), 2**62)
     if early is not None and early.height:
         seen.append(early.filter((pl.col("_rec") == rec) & (pl.col("timestamp_ms") < start)).select(key))
     seen = [x for x in seen if x.height]
