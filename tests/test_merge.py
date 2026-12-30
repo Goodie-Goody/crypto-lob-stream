@@ -952,3 +952,121 @@ def test_a_settlement_fetched_later_is_written_on_the_day_it_was_received(tmp_pa
         found += pl.read_parquet(f).height if f.exists() else 0
         assert f.exists() == (d == DAY)
     assert found == 1
+
+
+# ── review round 4 ───────────────────────────────────────────────────────────────────────────────────
+
+def test_the_first_delivery_is_found_across_files_by_arrival(tmp_path):
+    """The original, at T+100, is in a flush file saved late; a later delivery, at T+200, in the day's
+    file. The second has it at T+63, so the offset is 37 ms, not 137."""
+    folder = tmp_path / "main" / "depth" / "binance" / "BTCUSDT"
+    folder.mkdir(parents=True)
+    pl.DataFrame([_msg(T0 + 200, 5, ex=T0 + 50)]).write_parquet(folder / f"{DAY}.parquet")
+    pl.DataFrame([_msg(T0 + 100, 5, ex=T0 + 50)]).write_parquet(folder / "2026-12-18-235959.parquet")
+    _put(tmp_path / "second", "depth", [_msg(T0 + 63, 5, ex=T0 + 50)])
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    assert stats["clock_offset_ms"] == OFFSET and _read(tmp_path / "merged", "depth")["timestamp_ms"].to_list() == [T0 + 100]
+
+
+def test_main_rows_without_an_exchange_time_are_never_collapsed(tmp_path):
+    """Main Bybit ids 1, 2, 1, 2 across a restart, no exchange times: all four stay, one restart."""
+    w = ("bybit", "BTCUSDT")
+    rows = [{**_msg(T0 + 100 * k, i, first=i), "exchange_ts": None} for k, i in enumerate((1, 2, 1, 2))]
+    _put(tmp_path / "main", "depth", rows, where=w)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", DAY)
+    assert _ids(tmp_path / "merged", w) == [1, 2, 1, 2] and stats["counter_restarts"] == 1
+
+
+def test_a_main_row_without_an_exchange_time_keeps_its_place(tmp_path):
+    """Main ids 1, 2, 3, only 3 without an exchange time: still 1, 2, 3, no restart."""
+    _put(tmp_path / "main", "depth", [_msg(T0 + 100, 1), _msg(T0 + 200, 2), {**_msg(T0 + 300, 3), "exchange_ts": None}])
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    assert _ids(tmp_path / "merged") == [1, 2, 3] and stats["counter_restarts"] == 0 and stats["breaks_main"] == 0
+
+
+def test_exact_matches_are_made_before_loose_ones_across_the_group(tmp_path):
+    """Main: one full liquidation. Second: an older recorder's copy (no order fields) first, then the
+    full one. The full one takes its exact partner; the older one, nothing left to match, is added."""
+    w = ("binance_futures", "BTCUSDT")
+    core = {"exchange": "binance_futures", "asset": "BTCUSDT", "exchange_ts": T0, "side": "sell", "price": 100.0,
+            "quantity": 1.0}
+    fields = {"order_type": "LIMIT", "time_in_force": "IOC", "order_status": "FILLED", "avg_price": 100.0,
+              "last_filled_qty": 1.0, "filled_qty_cum": 1.0}
+    _put(tmp_path / "main", "liquidations", [{**core, **fields, "timestamp_ms": T0 + 3}], where=w)
+    folder = tmp_path / "second" / "liquidations" / "binance_futures" / "BTCUSDT"
+    folder.mkdir(parents=True)
+    pl.DataFrame([{**core, "timestamp_ms": T0 + 3}]).write_parquet(folder / f"{DAY}.parquet")              # older
+    pl.DataFrame([{**core, **fields, "timestamp_ms": T0 + 4}]).write_parquet(folder / "2026-12-18-020000.parquet")
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", DAY)
+    got = pl.read_parquet(tmp_path / "merged" / "liquidations" / "binance_futures" / "BTCUSDT" / f"{DAY}.parquet")
+    assert stats["liquidations_second"] == 1 and got.filter(pl.col("source") == "second")["order_status"].to_list() == [None]
+
+
+def test_a_table_folder_linked_into_an_input_is_refused(tmp_path):
+    _put(tmp_path / "main", "depth", [_msg(T0, 1)])
+    (tmp_path / "merged").mkdir()
+    (tmp_path / "merged" / "depth").symlink_to(tmp_path / "main" / "depth")
+    before = (tmp_path / "main" / "depth" / "binance" / "BTCUSDT" / f"{DAY}.parquet").read_bytes()
+    with pytest.raises(ValueError, match="is the input folder"):
+        merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    assert (tmp_path / "main" / "depth" / "binance" / "BTCUSDT" / f"{DAY}.parquet").read_bytes() == before
+
+
+def test_a_row_received_minutes_late_goes_to_the_day_it_arrived(tmp_path):
+    """Sent at 23:59:59, received at 00:03:00, outside the day before's read: it goes to the day it
+    arrived on, once."""
+    nxt = date(2026, 12, 19)
+    _put(tmp_path / "main", "depth", [_msg(MID - 60_000, 1)])
+    _put(tmp_path / "main", "depth", [_msg(MID + 180_000, 2, ex=MID - 1000), _msg(MID + 600_000, 3)], day=nxt)
+    found = []
+    for d in (DAY, nxt):
+        merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", d)
+        found += _ids(tmp_path / "merged", day=d)
+    assert sorted(found) == [1, 2, 3]
+
+
+def test_a_recording_with_no_exchange_time_column_stops_with_a_clear_error(tmp_path, monkeypatch, capsys):
+    from crypto_lob_stream import cli
+    old = {k: v for k, v in _msg(T0, 1).items() if k != "exchange_ts"}
+    _put(tmp_path / "main", "depth", [old])
+    with pytest.raises(ValueError, match="no exchange_ts column"):
+        merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    monkeypatch.setattr("sys.argv", ["crypto-lob-stream", "merge", "--main", str(tmp_path / "main"), "--second",
+                                     str(tmp_path / "second"), "--out", str(tmp_path / "o"), "--series",
+                                     "binance.BTCUSDT", "--start", str(DAY)])
+    with pytest.raises(SystemExit, match="merge: .*no exchange_ts column"):
+        cli.main()
+
+
+def test_the_merge_uses_no_join_option_newer_than_polars_1_0():
+    """pyproject allows polars>=1.0; nulls_equal appeared in 1.24."""
+    import inspect
+    from crypto_lob_stream import merge
+    assert "nulls_equal" not in inspect.getsource(merge)
+
+
+def test_a_settlement_the_main_got_days_earlier_isnt_added_again(tmp_path):
+    """The main fetched the 17 December settlement on the 18th; the second's first fetch was on the
+    19th. The 19th's merge finds the main's copy and adds nothing."""
+    w = ("binance_futures", "BTCUSDT")
+    nxt = date(2026, 12, 19)
+    s = {"exchange_ts": T0 - 9 * 3_600_000, "exchange": "binance_futures", "asset": "BTCUSDT",
+         "funding_rate": 1e-4, "mark_price": 100.0}
+    _put(tmp_path / "main", "funding_settlements", [{**s, "timestamp_ms": T0}], where=w)
+    _put(tmp_path / "second", "funding_settlements", [{**s, "timestamp_ms": MID + 3_600_000}], day=nxt, where=w)
+    total = 0
+    for d in (DAY, nxt):
+        merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", d)
+        f = tmp_path / "merged" / "funding_settlements" / "binance_futures" / "BTCUSDT" / f"{d}.parquet"
+        total += pl.read_parquet(f).height if f.exists() else 0
+    assert total == 1
+
+
+def test_an_untimed_row_follows_its_predecessor_even_when_the_clocks_differ(tmp_path):
+    """The main machine's clock is a second behind the exchange's, and id 2 has no exchange time.
+    Its own receive time would put it before 1; it follows 1, as it arrived."""
+    rows = [_msg(T0 + 100 * k, 1 + k, ex=T0 + 100 * k + 1000) for k in range(3)]
+    rows[1] = {**rows[1], "exchange_ts": None}
+    _put(tmp_path / "main", "depth", rows)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    assert _ids(tmp_path / "merged") == [1, 2, 3] and stats["counter_restarts"] == 0
