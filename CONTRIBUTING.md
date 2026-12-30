@@ -21,18 +21,23 @@ Every pull request is checked by the linter (ruff), the tests (every supported P
 
 ## How reviews work
 
-Reviews are there to stop serious problems, and they end. So the rule is set in advance:
+Development is fast at the moment, so reviews lean on an automated reviewer for every pull request and a second
+one for every release. The rule is set in advance:
 
-1. **Before merging**, a pull request gets a review (CodeRabbit runs on every one) and its follow-ups. Anything
-   **Major** is fixed before it merges: data lost or changed, wrong results, or a security problem.
-2. **Minor points and edge cases** found after that are written up as issues and fixed in a later pull request.
-   They don't hold the merge.
-3. **After two review rounds** on the same pull request, it is merged unless something Major is still open.
-4. **Before each release**, the whole change since the last tag gets one review by a second reviewer, Gemini
-   through the Antigravity CLI (or a person), and the real-data checks (checkpoints, memory and run time on every
-   exchange, issue #98) are run again. Anything Major it finds is fixed before the
-   tag; the rest is written up as issues.
-5. Every fix comes with a test that fails without it, whoever found the problem.
+1. **Every pull request** is reviewed by CodeRabbit, which runs on each one. Every point it raises is sorted
+   before the merge: fixed, or answered with a reason it accepts (a misreading of the code, say). Each fix comes
+   with a test that fails without it.
+2. **Once every point is sorted**, the pull request's latest commit gets a full review again (ask for one with
+   `@coderabbitai review` if it doesn't start by itself). The pull request is ready when a full review raises
+   nothing new.
+3. **A person reviews it and merges it**: for now the maintainer. Once there are regular contributors, each pull
+   request also gets a review from one of them.
+4. **Every release** gets a second pass over the whole change since the last tag, by Gemini through the
+   Antigravity CLI, and the real-data checks (checkpoints, memory and run time on every exchange, issue #98) are
+   run again. Every bug it finds is fixed, with a test, and it reviews again until a pass finds nothing. Then the
+   release is tagged.
+5. **Later**, when development slows and the package is more settled, a contributor will also review each release
+   before it is tagged.
 
 ## What a change needs
 
