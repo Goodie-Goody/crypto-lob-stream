@@ -153,9 +153,12 @@ class BookReconstructor:
         cut = self.cut_each_update and self.max_depth is not None
         msg, side = getattr(self, "_open", None) or (object(), None)
         for r in rows:
-            # one message: same ids and receive time, bids then asks (Kraken's ids are times in
-            # ms, so two of its messages can share them; a bid after an ask starts a new one)
-            this = (r.get("first_update_id"), r.get("last_update_id"), r.get("timestamp_ms"))
+            # one message: the same arrival (arrival_us, one per message); in older files the same
+            # ids and receive time, bids then asks (Kraken's ids are times in ms, so two of its
+            # messages can share them; a bid after an ask starts a new one)
+            a = r.get("arrival_us")
+            this = ("arrival", a) if a is not None else \
+                (r.get("first_update_id"), r.get("last_update_id"), r.get("timestamp_ms"))
             if cut and (this != msg or (side == "ask" and r["side"] == "bid")):
                 self._prune()
             msg, side = this, r["side"]
@@ -287,8 +290,8 @@ def reconstruct(
                         continue
                     if by_id and r["last_update_id"] > until_id:
                         continue
-                    key = (r["last_update_id"], r["timestamp_ms"], i) if by_exchange_id \
-                        else (r["timestamp_ms"], i, r["last_update_id"])
+                    key = (r["last_update_id"], _arr(r), i) if by_exchange_id \
+                        else (_arr(r), i, r["last_update_id"])
                     if best is None or key > best[0]:
                         best = (key, [r])
                     elif key == best[0]:
@@ -303,8 +306,8 @@ def reconstruct(
     # A compacted file holds many snapshots one after another: use only the last one.
     last = snapshot_rows[-1]
     snapshot_rows = [r for r in snapshot_rows
-                     if r["timestamp_ms"] == last["timestamp_ms"] and r["last_update_id"] == last["last_update_id"]]
-    snapshot_anchor_id, snapshot_ts = last["last_update_id"], last["timestamp_ms"]
+                     if _arr(r) == _arr(last) and r["last_update_id"] == last["last_update_id"]]
+    snapshot_anchor_id, snapshot_ts, snapshot_arr = last["last_update_id"], last["timestamp_ms"], _arr(last)
     if max_depth is ...:
         sides = [r["side"] for r in snapshot_rows]
         max_depth = captured_depth(exchange, max(sides.count("bid"), sides.count("ask")))
@@ -392,7 +395,8 @@ def reconstruct(
                 received = []
                 for r in rows:
                     ts = r["timestamp_ms"]
-                    if not started and (ts >= snapshot_ts or (r.get("exchange_ts") or 0) > snapshot_ts):
+                    # arrival, not receive time: a clock set back doesn't move the start
+                    if not started and (_arr(r) >= snapshot_arr or (r.get("exchange_ts") or 0) > snapshot_ts):
                         started, last_ts = True, snapshot_ts
                     clock_set_back = clock_set_back or ts < last_ts
                     last_ts = ts
@@ -413,7 +417,7 @@ def reconstruct(
                     ts, first = r["timestamp_ms"], r.get("first_update_id")
                     stepped = stepped or (last_ts - ts > 1000)
                     last_ts = max(last_ts, ts)
-                    this = (first, r["last_update_id"], ts)
+                    this = (first, r["last_update_id"], r.get("arrival_us") or ts)
                     if this != msg:
                         msg = this
                         linked = first is not None and chain is not None and first - offset == chain
@@ -517,7 +521,16 @@ def _flush_time_ms(path: Path) -> Optional[int]:
 # Depth files are read, and turned into Python rows, this many rows at a time.
 PIECE = 50_000
 # What the replay reads of a depth file; the other columns would only take memory.
-DEPTH_COLUMNS = ("timestamp_ms", "exchange_ts", "side", "price", "quantity", "first_update_id", "last_update_id")
+DEPTH_COLUMNS = ("timestamp_ms", "exchange_ts", "side", "price", "quantity", "first_update_id", "last_update_id",
+                 "arrival_us")
+
+
+def _arr(r) -> int:
+    """When a row (or snapshot) arrived, in microseconds: arrival_us, which never goes back and is
+    one per message (recorders from 0.16.0), or else the receive time; the two agree to within a
+    millisecond, so files with and without it can be compared."""
+    a = r.get("arrival_us")
+    return a if a is not None else r["timestamp_ms"] * 1000
 
 
 def _depth_batches(path: Path, in_id_order: bool):

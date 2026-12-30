@@ -42,6 +42,7 @@ Coinbase and Kraken have no real exchange-assigned sequence number for `first_up
 | quantity | float64 | 0.0 means the level was removed |
 | first_update_id | int64 | Sequence start (exchange-specific; falls back to timestamp where no sequence id exists) |
 | last_update_id | int64 | Sequence number for replay ordering |
+| arrival_us | int64 | When the message arrived, in microseconds: the later of the recorder's clock and one past the last arrival, so it never goes back and is one per message, shared with snapshots. Null in files from recorders before 0.16.0 |
 
 ## snapshots
 
@@ -54,6 +55,7 @@ Coinbase and Kraken have no real exchange-assigned sequence number for `first_up
 | price | float64 | |
 | quantity | float64 | |
 | last_update_id | int64 | Snapshot anchor for diff replay |
+| arrival_us | int64 | When the snapshot arrived, on the same timeline as depth's `arrival_us`. Null before 0.16.0 |
 
 A snapshot is captured at the start of every connection (and after reconnects), and again automatically whenever a gap is detected and `resync_on_gap=True`. Binance fetches it via REST; the other exchanges deliver it over the WebSocket.
 

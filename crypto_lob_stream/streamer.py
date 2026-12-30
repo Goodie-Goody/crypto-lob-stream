@@ -267,6 +267,11 @@ class LOBStreamer:
         # Buffers are keyed by "{exchange}:{asset}" so the same symbol on
         # two different exchanges (e.g. BTCUSDT on both Binance and Bybit)
         # never collides.
+        # The arrival order of book messages and snapshots, shared by both tables (arrival_us): a
+        # time in microseconds that never goes back and is never the same twice, the later of the
+        # clock and one past the last. A clock set back can't reorder what arrived, and two Kraken
+        # messages in one millisecond are told apart.
+        self._arrival_us = 0
         self._trade_buffer: dict = defaultdict(list)
         self._depth_buffer: dict = defaultdict(list)
         self._checkpoint_buffer: dict = defaultdict(list)
@@ -373,6 +378,9 @@ class LOBStreamer:
         try:
             need = self._need_from.get(key)
             records = await self._get_snapshot(exch, asset)
+            arrival = self._next_arrival()
+            for r in records:
+                r["arrival_us"] = arrival
             last_uid = records[0].get("last_update_id", 0) if records else None
             problem = None
             if not records:
@@ -436,8 +444,10 @@ class LOBStreamer:
         records = exch.parse_snapshot(asset, raw)
         if not records:
             return
+        arrival = self._next_arrival()
         for r in records:
             r["exchange"] = exch.name
+            r["arrival_us"] = arrival
         ts_str = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M%S")
         # Written in a worker thread so a big book (Coinbase's run to megabytes) or a slow
         # disk doesn't pause every feed. The live sequence is re-anchored right away either
@@ -497,6 +507,9 @@ class LOBStreamer:
         except Exception as e:
             logger.error(f"[{exch.name}] Checkpoint: {type(e).__name__}: {e}")
         for asset, records in books.items():
+            arrival = self._next_arrival()
+            for r in records:
+                r["arrival_us"] = arrival
             self._checkpoint_buffer[self._key(exch.name, asset)].extend(records)
         missing = [a for a in feed.assets if not books.get(a)]
         if missing:
@@ -655,7 +668,11 @@ class LOBStreamer:
 
     # ── Normalised record dispatch ──────────────────────────────────────────────
 
-    def _ingest(self, exchange_name: str, exch: Exchange, record: dict):
+    def _next_arrival(self) -> int:
+        self._arrival_us = max(time.time_ns() // 1000, self._arrival_us + 1)
+        return self._arrival_us
+
+    def _ingest(self, exchange_name: str, exch: Exchange, record: dict, arrival_us: Optional[int] = None):
         rtype = record.get("type")
         asset = record["asset"]
         key = self._key(exchange_name, asset)
@@ -687,6 +704,7 @@ class LOBStreamer:
                 "quantity":        record["quantity"],
                 "first_update_id": record["first_update_id"],
                 "last_update_id":  record["last_update_id"],
+                "arrival_us":      arrival_us if arrival_us is not None else self._next_arrival(),
             }
             if self.detect_gaps and exch.has_sequence_ids:
                 self._check_gap(exch, asset, record["first_update_id"], record["last_update_id"])
@@ -1162,8 +1180,9 @@ class LOBStreamer:
                                 self._snapshot_taken.add(key)
                             continue
 
+                        arrival = self._next_arrival()          # one message: one arrival
                         for record in self._parse(exch, exch.parse_message, raw):
-                            self._ingest(exch.name, exch, record)
+                            self._ingest(exch.name, exch, record, arrival)
 
             except asyncio.CancelledError:
                 reason = "stopped"
@@ -1243,8 +1262,9 @@ class LOBStreamer:
                             continue
                         if raw.get("event") in ("subscribe", "error"):
                             continue
+                        arrival = self._next_arrival()
                         for record in self._parse(exch, exch.parse_aux_message, raw):
-                            self._ingest(exch.name, exch, record)
+                            self._ingest(exch.name, exch, record, arrival)
 
             except asyncio.CancelledError:
                 reason = "stopped"
