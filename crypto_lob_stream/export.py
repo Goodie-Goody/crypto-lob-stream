@@ -129,20 +129,15 @@ def _files_for(index, h0: datetime, hours: float) -> list[Path]:
     return out
 
 
-def _read_hour(paths: list[Path], h0: datetime, cols: list[str], hours: float = 1, order: bool = False):
-    """Rows received in [h0, h0 + hours) from the files, each file's in its own order. With order,
-    a column _t: the latest receive time so far in the row's own file, which never goes back where
-    a clock was set back, so sorting by it keeps each file's order (a merged day's is the exchange's)."""
+def _read_hour(paths: list[Path], h0: datetime, cols: list[str], hours: float = 1):
     pl = _pl()
     lo = int(h0.timestamp() * 1000)
     hi = lo + int(3_600_000 * hours)
     parts = []
     for p in paths:
         have = [c for c in cols if c in pl.read_parquet_schema(p)]
-        df = pl.scan_parquet(p).select(have)
-        if order:
-            df = df.with_columns(pl.col("timestamp_ms").cum_max().alias("_t"))
-        df = df.filter((pl.col("timestamp_ms") >= lo) & (pl.col("timestamp_ms") < hi)).collect()
+        df = (pl.scan_parquet(p).select(have)
+              .filter((pl.col("timestamp_ms") >= lo) & (pl.col("timestamp_ms") < hi)).collect())
         if df.height:
             parts.append(df)
     return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
@@ -218,17 +213,15 @@ def book_rows(venue: str, depth, snaps, qty_scale: float = 1.0, trim: DepthTrimm
         else:                         # Binance U/u; Bybit u (first == final)
             ids = [first.alias("first_update_id"), final.alias("final_update_id"),
                    pl.lit(None, pl.Int64).alias("prev_final_update_id")]
-        # where the rows' files were read in order (_read_hour's _t), each file's order stands
-        t = pl.col("_t") if "_t" in depth.columns else pl.col("timestamp_ms")
         frames.append(depth.with_row_index("_i").select(
-            pl.col("timestamp_ms"), t.alias("_t"), pl.lit(1).alias("_k"), pl.col("_i"),
+            pl.col("timestamp_ms"), pl.lit(1).alias("_k"), pl.col("_i"),
             pl.when(ex > 0).then(ex).otherwise(pl.col("timestamp_ms")).alias("event_time"),
             pl.lit("update").alias("event_type"), pl.col("side"),
             pl.col("price").cast(pl.Float64), pl.col("quantity").cast(pl.Float64), *ids,
             final.alias("_msg")))
     if snaps.height:
         frames.append(snaps.with_row_index("_i").select(
-            pl.col("timestamp_ms"), pl.col("timestamp_ms").alias("_t"), pl.lit(0).alias("_k"), pl.col("_i"),
+            pl.col("timestamp_ms"), pl.lit(0).alias("_k"), pl.col("_i"),
             pl.col("timestamp_ms").alias("event_time"),
             pl.lit("snapshot").alias("event_type"), pl.col("side"),
             pl.col("price").cast(pl.Float64), pl.col("quantity").cast(pl.Float64),
@@ -239,7 +232,7 @@ def book_rows(venue: str, depth, snaps, qty_scale: float = 1.0, trim: DepthTrimm
             pl.col("last_update_id").cast(pl.Int64).alias("_msg")))
     if not frames:
         return pl.DataFrame()
-    order = ["_msg", "_k", "_i"] if venue == "binance_futures" else ["_t", "_k", "_i"]
+    order = ["_msg", "_k", "_i"] if venue == "binance_futures" else ["timestamp_ms", "_k", "_i"]
     df = pl.concat(frames, how="vertical_relaxed").sort(order, maintain_order=True)
     if qty_scale != 1.0:
         df = df.with_columns(pl.col("quantity") * qty_scale)
@@ -247,7 +240,7 @@ def book_rows(venue: str, depth, snaps, qty_scale: float = 1.0, trim: DepthTrimm
         df = trim.apply(df)
     # keep event time non-decreasing in apply order (a snapshot's receive time can
     # be a few ms after the exchange time of the update received next)
-    return df.with_columns(pl.col("event_time").cum_max()).drop("timestamp_ms", "_t", "_k", "_i", "_msg")
+    return df.with_columns(pl.col("event_time").cum_max()).drop("timestamp_ms", "_k", "_i", "_msg")
 
 
 def trade_rows(trades):
@@ -365,7 +358,7 @@ def export_series(src: str | Path, dest: str | Path, series: str, start: date, e
 
     def book_span(h0, start=None, hours=1.0):
         # always look through the whole hour's files: one file can cover an hour or a day
-        return book_rows(venue, _read_hour(_files_for_hour(idx["depth"], h0), start or h0, DEPTH_COLS, hours, order=True),
+        return book_rows(venue, _read_hour(_files_for_hour(idx["depth"], h0), start or h0, DEPTH_COLS, hours),
                          _read_hour(_files_for_hour(idx["snapshots"], h0), start or h0, SNAP_COLS, hours), scale, trim)
 
     def write_book(h0, path) -> int:

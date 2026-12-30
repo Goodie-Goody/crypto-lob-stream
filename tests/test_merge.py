@@ -1480,24 +1480,6 @@ def test_earlier_copies_are_counted_once_whichever_way_they_are_read(tmp_path, w
     assert got.filter(pl.col("last_update_id") == ex_b).height == 2
 
 
-def test_the_exchanges_order_survives_export(tmp_path):
-    """The clock-step day, merged (1, 2, 3, 4 in the exchange's order, receive times 100, 200, 150,
-    300) and then exported: the book rows keep 1, 2, 3, 4, and the receive times stay as recorded."""
-    from crypto_lob_stream.export import export_series
-    folder = tmp_path / "main" / "depth" / "binance" / "BTCUSDT"
-    folder.mkdir(parents=True)
-    rows = [_msg(T0 + 100, 1, ex=T0 + 95), _msg(T0 + 200, 2, ex=T0 + 195), _msg(T0 + 150, 3, ex=T0 + 295),
-            _msg(T0 + 300, 4, ex=T0 + 395)]
-    pl.DataFrame(rows).write_parquet(folder / f"{DAY}.parquet")
-    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
-    assert pl.read_parquet(tmp_path / "merged" / "depth" / "binance" / "BTCUSDT" / f"{DAY}.parquet")[
-        "timestamp_ms"].to_list() == [T0 + 100, T0 + 200, T0 + 150, T0 + 300]
-    export_series(tmp_path / "merged", tmp_path / "out", "binance.BTCUSDT", DAY, DAY)
-    book = pl.concat([pl.read_parquet(f) for f in sorted((tmp_path / "out").rglob("*.parquet"))
-                      if "trades" not in f.parts], how="diagonal_relaxed")
-    updates = book.filter(pl.col("event_type") == "update")
-    assert updates["final_update_id"].to_list() == [1, 2, 3, 4]
-
 
 @pytest.mark.parametrize("main_has_it", [False, True])
 def test_a_liquidation_repeated_a_day_later_is_kept_twice(tmp_path, main_has_it):
