@@ -66,7 +66,6 @@ def test_a_trade_without_a_field_the_row_needs_is_refused():
 
 @pytest.mark.parametrize("change, why", [
     ({"side": "buy"}, "depth side 'buy'"),
-    ({"first_update_id": 7}, "first_update_id after last_update_id"),
     ({"quantity": 0.0}, None),                            # 0 removes a level: a real update
 ])
 def test_book_rows(change, why):
@@ -121,3 +120,37 @@ def test_a_record_missing_a_field_does_not_reach_the_buffers(tmp_path):
 def test_fuzzing_holds_on_a_fixed_sample():
     """Without atheris: 3000 changed real messages, the same every run (fuzz/fuzz_parsers.py)."""
     assert fuzz_parsers.check_many(3000, seed=0) == 3000
+
+
+def test_a_fill_count_past_int32_is_refused_and_the_largest_int32_is_kept():
+    """fill_count is an int32 column: 2**31 - 1 can be written, 2**31 can't (pyarrow would refuse it)."""
+    from crypto_lob_stream.schemas import TRADE_SCHEMA
+    assert TRADE_SCHEMA.field("fill_count").type == pa.int32()
+    assert row_problem({**GOOD_TRADE, "fill_count": 2**31 - 1}) is None
+    assert "outside 0..2147483647" in (row_problem({**GOOD_TRADE, "fill_count": 2**31}) or "")
+
+
+def test_a_depth_record_whose_first_id_is_after_its_last_is_kept():
+    """OKX's counter reset: prevSeqId 1000, seqId 5."""
+    assert row_problem({**GOOD_DEPTH, "first_update_id": 1000, "last_update_id": 5}) is None
+
+
+def test_the_seed_collector_fails_when_a_test_fails_and_keeps_its_seeds(tmp_path, monkeypatch):
+    import collect_seeds
+    monkeypatch.setattr(collect_seeds, "SEEDS", tmp_path)
+
+    def failing(args, plugins):
+        plugins[0].seen[("okx", "parse_depth")] = {'{"raw": 1}'}
+        return 1
+    monkeypatch.setattr(collect_seeds.pytest, "main", failing)
+    with pytest.raises(SystemExit) as stop:
+        collect_seeds.main()
+    assert "a test failed" in str(stop.value.code)
+    assert len(list((tmp_path / "okx" / "parse_depth").glob("*.json"))) == 1
+
+
+def test_the_seed_corpus_is_in_git():
+    import subprocess
+    tracked = subprocess.run(["git", "ls-files", "fuzz/seeds"], capture_output=True, text=True,
+                             cwd=Path(__file__).resolve().parents[1]).stdout.split()
+    assert len(tracked) >= 300

@@ -1,0 +1,1 @@
+{"asset": null, "raw": {"arg": {"channel": "liquidation-orders"}, "data": [{"details": [{"bkPx": "1", "side": "buy", "sz": "1", "ts": "1625184500000"}], "instId": "BTC-USDT-SWAP"}]}}

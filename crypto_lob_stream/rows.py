@@ -19,6 +19,7 @@ from typing import Optional
 from .schemas import (BOOK_TICKER_SCHEMA, DEPTH_SCHEMA, FUNDING_SCHEMA, LIQUIDATION_SCHEMA,
                       OPEN_INTEREST_SCHEMA, TRADE_SCHEMA)
 
+INT32_MAX = 2**31 - 1
 INT64_MAX = 2 ** 63 - 1
 
 # the record fields each type's row is made from: (row field, record field, required)
@@ -79,8 +80,9 @@ def _value_problem(field: str, v) -> Optional[str]:
     if field in _TIMES or field in _IDS or field == "fill_count":
         if not _int(v):
             return f"{field} is {type(v).__name__}, not an integer"
-        if not (0 <= v <= INT64_MAX):
-            return f"{field} {v} is outside 0..2**63-1"
+        top = INT32_MAX if field == "fill_count" else INT64_MAX     # fill_count is an int32 column
+        if not (0 <= v <= top):
+            return f"{field} {v} is outside 0..{top}"
         if field in _TIMES and v == 0:
             return f"{field} is 0"
         return None
@@ -124,9 +126,8 @@ def row_problem(record) -> Optional[str]:
         problem = _value_problem(field, v)
         if problem:
             return problem
-    if rtype == "depth":
-        if record["side"] not in ("bid", "ask"):
-            return f"depth side {record['side']!r}"
-        if record["first_update_id"] > record["last_update_id"]:
-            return "first_update_id after last_update_id"
+    # first_update_id can be after last_update_id: OKX's counter reset (seqId below prevSeqId) is a
+    # real message, whose levels are kept and whose reset the sequence check records.
+    if rtype == "depth" and record["side"] not in ("bid", "ask"):
+        return f"depth side {record['side']!r}"
     return None

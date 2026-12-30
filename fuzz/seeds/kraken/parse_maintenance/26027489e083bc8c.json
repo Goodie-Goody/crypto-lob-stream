@@ -1,0 +1,1 @@
+{"asset": null, "raw": {"error": [], "result": {"events": [{"affected_services": ["spot_rest", "spot_ws"], "event_id": 34, "expected_end_utc": "2026-05-14T02:30:00Z", "expected_start_utc": "2026-05-14T02:00:00Z", "phase": "announced", "source_url": "https://status.kraken.com/incidents/d3f8h1xpqv62", "time_to_start_s": 236940, "title": "REST API infrastructure upgrade"}]}}}

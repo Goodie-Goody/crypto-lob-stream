@@ -1,0 +1,1 @@
+{"asset": null, "raw": {"data": [{"S": "Sell", "T": 1, "p": "65000", "s": "BTCUSDT", "v": "1"}, {"S": "Buy", "T": 2, "p": "65001", "s": "BTCUSDT", "v": "2"}], "topic": "allLiquidation.BTCUSDT", "ts": 1, "type": "snapshot"}}

@@ -1,0 +1,1 @@
+{"asset": null, "raw": {"channel": "book", "data": [{"asks": [], "bids": [{"price": 1, "qty": 1}], "symbol": "BTC/USD", "timestamp": "garbage"}], "type": "update"}}

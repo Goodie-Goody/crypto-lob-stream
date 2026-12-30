@@ -47,6 +47,8 @@ def load_seeds():
         exchange, parser = f.parts[-3], f.parts[-2]
         seed = json.loads(f.read_text())
         out.append((exchange, parser, seed["asset"], seed["raw"]))
+    if not out:
+        raise SystemExit(f"no seeds in {SEEDS}: run fuzz/collect_seeds.py")
     return out
 
 

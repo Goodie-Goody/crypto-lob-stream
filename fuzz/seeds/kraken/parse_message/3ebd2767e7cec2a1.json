@@ -1,0 +1,1 @@
+{"asset": null, "raw": {"channel": "trade", "data": [{"price": 65000.0, "qty": 0.1, "side": "buy", "symbol": "BTC/USD", "timestamp": "2026-06-12T11:05:57.123456Z", "trade_id": 99}], "type": "update"}}

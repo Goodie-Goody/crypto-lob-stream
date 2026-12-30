@@ -51,7 +51,7 @@ def main():
     rec = Recorder()
     code = pytest.main(["-q", "-p", "no:cacheprovider", "-x", *TESTS], plugins=[rec])
     if code not in (0, 1):
-        sys.exit(code)
+        sys.exit(code)                  # pytest itself failed: nothing worth writing
     n = 0
     for (exchange, method), texts in sorted(rec.seen.items()):
         folder = SEEDS / exchange / method
@@ -61,6 +61,10 @@ def main():
             (folder / f"{name}.json").write_text(text + "\n")
             n += 1
     print(f"{n} seeds in {SEEDS}")
+    if code:
+        # a test failed, and -x stopped the run there: the seeds so far are kept to look at,
+        # but the corpus is not complete
+        sys.exit(f"a test failed: only the seeds up to it were collected ({n})")
 
 
 if __name__ == "__main__":

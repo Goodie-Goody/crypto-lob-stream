@@ -1,0 +1,1 @@
+{"asset": null, "raw": {"data": {"fundingRate": "0.0001", "markPrice": "48000.5", "nextFundingTime": "1765904400000", "openInterest": "70000.1", "openInterestValue": "3360000000", "symbol": "BTCUSDT"}, "topic": "tickers.BTCUSDT", "ts": 1765900800000, "type": "snapshot"}}
