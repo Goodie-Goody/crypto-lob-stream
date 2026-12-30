@@ -816,30 +816,42 @@ def test_no_more_than_twice_the_workers_wait_in_staging(tmp_path, repo, monkeypa
 
 
 def test_an_error_cancels_the_fetches_still_queued(tmp_path, repo, monkeypatch):
-    """Two workers, so four files in the window: the 1st comes back fast with a wrong checksum, the
-    others take a while. When the 1st fails, the 2nd and 3rd are running and the 4th is still
-    queued: it is cancelled, never started."""
+    """Two workers, four files in the window. The 1st comes back with a wrong checksum once the 2nd
+    is running; the 2nd, and the 3rd if it gets the 1st's worker, are held until a cancel happens.
+    Both workers are busy, so the 4th is still queued: it is cancelled, never started. Signals, not
+    sleeps, set this up; every wait has a timeout, so a regression fails, not hangs."""
     import threading
-    import time
+    from concurrent.futures import Future
     for d in range(1, 21):
         repo(f"2026-12-{d:02d}", "trades", [{"timestamp_ms": d}])
-    real = dl._fetch
+    real, real_cancel = dl._fetch, Future.cancel
     started, lock = [], threading.Lock()
+    second_running, cancelled = threading.Event(), threading.Event()
+
+    def cancel(self):
+        cancelled.set()
+        return real_cancel(self)
+    monkeypatch.setattr(Future, "cancel", cancel)
 
     def fetch(repo_id, path, revision, staging):
+        day = path[-18:-8]
         if path.endswith(".parquet"):
             with lock:
-                started.append(path[-18:-8])
-            if not path.endswith("2026-12-01.parquet"):
-                time.sleep(0.3)
-        got = real(repo_id, path, revision, staging)
-        if path.endswith("2026-12-01.parquet"):
+                started.append(day)
+            if day == "2026-12-02":
+                second_running.set()
+        if day == "2026-12-01":
+            assert second_running.wait(10), "the 2nd never started"
+            got = real(repo_id, path, revision, staging)
             got.write_bytes(b"not the published file")
-        return got
+            return got
+        if day in ("2026-12-02", "2026-12-03"):
+            cancelled.wait(10)                     # held until the 4th is cancelled (or 10 s pass)
+        return real(repo_id, path, revision, staging)
     monkeypatch.setattr(dl, "_fetch", fetch)
     with pytest.raises(ValueError, match="checksum"):
         dl.download("binance", "BTCUSDT", "2026-12-01", "2026-12-20", tables="trades", dest=tmp_path / "d", workers=2)
-    assert "2026-12-04" not in started and len(started) == 3
+    assert cancelled.is_set() and "2026-12-04" not in started and len(started) <= 3
 
 
 def test_a_file_cleared_during_the_download_is_fetched_again(tmp_path, repo, monkeypatch):
