@@ -272,7 +272,7 @@ def _late(late_ms: int):
     return _has_time() & ~_on_time(late_ms)
 
 
-def _written_before(df, dest, table, venue, folder, day, late_ms, how, key, extra=()) -> list:
+def _written_before(df, dest, table, venue, folder, day, late_ms, how, key, extra=(), root=None) -> list:
     """Of the copies in df (a row number _ri), the ones an earlier merged day already holds. Merging
     days in order (merge_days does), each message is written once, by the first day to take any copy
     of it, whatever the lateness or the clocks. Two cases:
@@ -293,7 +293,12 @@ def _written_before(df, dest, table, venue, folder, day, late_ms, how, key, extr
                occurrence (_n) already counts its own recording's copies received on earlier days
                (_earlier_occurrences, before the two recordings are matched), so a repeat a day
                later isn't taken for the first
-      content  one to one as _match_rows matches, the newer columns equal or empty (perpetuals)
+      content  one to one as _match_rows matches, the newer columns equal or empty (perpetuals).
+               With `root` (the copies' own recording; liquidations), the copies it received
+               earlier, from the earliest late copy's exchange day to the day before this one, are
+               matched to the earlier output first: a late copy matches only what they leave, so a
+               genuine repeat isn't taken for the first. Not for settled funding: a settlement
+               fetched again is a refetch, not a repeat
     """
     pl = _pl()
     if not df.height or "exchange_ts" not in df.columns:
@@ -311,7 +316,13 @@ def _written_before(df, dest, table, venue, folder, day, late_ms, how, key, extr
         held = [_written(dest, table, venue, folder, d, key, extra, since=since) for d in _span(first, day)]
         # the ordinary outputs read above cover first onwards; the side files, only the days before it
         held.append(_ahead(dest, "written", table, venue, folder, first, since, d0))
-        drop |= _held(late, held, how, key, extra)
+        own = None
+        if root is not None:
+            cols = [*key, *extra]
+            own = [x for x in (_read_day(Path(root), table, venue, folder, d, PERP_TABLES[table][0]) for d in _span(first, day))
+                   if x.height and "exchange_ts" in x.columns]
+            own = [x.filter(ex >= since).select([c for c in cols if c in x.columns]) for x in own]
+        drop |= _held(late, held, how, key, extra, own)
     # every copy with an exchange time today or later: an earlier day may have taken one ahead
     ahead = df.filter(usable & (ex >= d0))
     if ahead.height:
@@ -356,8 +367,10 @@ def _written(dest, table, venue, folder, d, key, extra, since=None):
     return got.select([c for c in (*key, *extra) if c in names]).collect()
 
 
-def _held(cand, held, how, key, extra) -> set:
-    """The _ri of the rows of cand that `held` (frames merged days wrote) already has."""
+def _held(cand, held, how, key, extra, own=None) -> set:
+    """The _ri of the rows of cand that `held` (frames merged days wrote) already has. For content,
+    `own` (frames of cand's own recording's earlier copies) is matched to `held` first, and cand
+    only to what is left."""
     pl = _pl()
     held = [h for h in held if h is not None and h.height]
     if not held:
@@ -374,6 +387,17 @@ def _held(cand, held, how, key, extra) -> set:
     pool = {}
     for row in fill(held).select(*key, *cols_x).iter_rows():
         pool.setdefault(row[:len(key)], []).append(row[len(key):])
+    for x in own or ():
+        if not x.height:
+            continue
+        x = fill(x.with_columns([pl.col(k).cast(cand.schema[k]) for k in key]))
+        earlier = {}
+        for row in x.select(*key, *cols_x).iter_rows():
+            earlier.setdefault(row[:len(key)], []).append(row[len(key):])
+        for c, rs in earlier.items():
+            if c in pool:
+                taken = _assign(pool[c], rs)                  # the written rows they account for
+                pool[c] = [v for j, v in enumerate(pool[c]) if j not in taken]
     groups = {}
     for r in fill(cand).select("_ri", *key, *cols_x).rows():
         groups.setdefault(r[1:1 + len(key)], []).append(r)
@@ -611,12 +635,12 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
                              f"(recorded before 0.9.0?); the merge needs the exchange's time")
         return df.with_columns(pl.col("timestamp_ms").alias("_recv")) if df.height else df
 
-    def held_before(df, table, late, how, key, extra=()):
+    def held_before(df, table, late, how, key, extra=(), root=None):
         """df without the copies whose message an earlier merged day holds; and how many."""
         if not df.height:
             return df, 0
         df = df.with_row_index("_ri")
-        drop = _written_before(df, dest, table, venue, folder, day, late, how, key, extra)
+        drop = _written_before(df, dest, table, venue, folder, day, late, how, key, extra, root)
         return df.filter(~pl.col("_ri").is_in(drop)).drop("_ri"), len(drop)
 
     # ── book messages ────────────────────────────────────────────────────────────────────────
@@ -773,7 +797,9 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
                     kept = []
                     for src in ("main", "second"):
                         part, gone[src] = held_before(merged.filter(pl.col("source") == src), table, late,
-                                                      "content", core, extra_cols)
+                                                      "content", core, extra_cols,
+                                                      {"main": main, "second": second}[src]
+                                                      if table == "liquidations" else None)
                         kept.append(part)
                     merged = pl.concat([x for x in kept if x.height], how="diagonal_relaxed").sort(
                         "timestamp_ms", maintain_order=True) if any(x.height for x in kept) else merged.clear()

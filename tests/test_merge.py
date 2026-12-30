@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 pl = pytest.importorskip("polars")
-from crypto_lob_stream.merge import chain_breaks, clock_offset_ms, merge_series  # noqa: E402
+from crypto_lob_stream.merge import chain_breaks, clock_offset_ms, merge_days, merge_series  # noqa: E402
 
 DAY = date(2026, 12, 18)
 T0 = int(datetime(2026, 12, 18, 1, 0, tzinfo=timezone.utc).timestamp() * 1000)
@@ -1497,3 +1497,21 @@ def test_the_exchanges_order_survives_export(tmp_path):
                       if "trades" not in f.parts], how="diagonal_relaxed")
     updates = book.filter(pl.col("event_type") == "update")
     assert updates["final_update_id"].to_list() == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("main_has_it", [False, True])
+def test_a_liquidation_repeated_a_day_later_is_kept_twice(tmp_path, main_has_it):
+    """The second recording received L on the 18th and an identical copy, late, on the 19th: two
+    occurrences, as if both had come on the 18th. With the main holding L once, still two."""
+    w = ("binance_futures", "BTCUSDT")
+    day2 = DAY + timedelta(days=1)
+    liq = {"exchange_ts": T0, "exchange": "binance_futures", "asset": "BTCUSDT", "side": "sell", "price": 100.0,
+           "quantity": 1.0, "order_type": "LIMIT", "time_in_force": "IOC", "order_status": "FILLED",
+           "avg_price": 100.0, "last_filled_qty": 1.0, "filled_qty_cum": 1.0}
+    _put(tmp_path / "second", "liquidations", [{**liq, "timestamp_ms": T0 + 3}], where=w)
+    _put(tmp_path / "second", "liquidations", [{**liq, "timestamp_ms": MID + 3_600_000}], day=day2, where=w)
+    if main_has_it:
+        _put(tmp_path / "main", "liquidations", [{**liq, "timestamp_ms": T0 + 4}], where=w)
+    merge_days(tmp_path / "main", tmp_path / "second", tmp_path / "merged", ["binance_futures.BTCUSDT"], DAY, day2)
+    out = tmp_path / "merged" / "liquidations" / "binance_futures" / "BTCUSDT"
+    assert sum(pl.read_parquet(f).height for f in out.glob("*.parquet")) == 2
