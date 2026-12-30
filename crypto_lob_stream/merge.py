@@ -26,8 +26,9 @@ How:
                 twice is kept once, as first read. Messages are written in the exchange's order,
                 its time then the id, which no file order, receive clock or counter restart can
                 change. A main row with no exchange time is kept as read, after the message it
-                arrived behind. A second-recording row with no exchange time can't be matched: it
-                is left out and counted.
+                arrived behind (before the first, if it arrived before any), all the levels of one
+                such message together. A second-recording row with no exchange time can't be
+                matched: it is left out and counted.
                 Coinbase and Kraken have no ids (their last_update_id is the exchange's message
                 time, in ms), and no per-message checksum is kept, so a book row is matched by
                 what it says: exchange time, side, price and size, the n-th such row in each
@@ -36,23 +37,26 @@ How:
                 and counted, as above.
   trades        by the exchange's trade id, the same way, one per id in each recording. A
                 second-recording trade with no id can't be matched, so it is left out and counted.
-  files         a row in both an hour's flush file and the day's file counts once; a row that
+  files         a row in both an hour's flush file and the day's file counts once, in the day's
+                file's place; a row only a flush file has goes where it arrived. A row that
                 genuinely repeats within one file (Kraken gives every row of a packet one
                 receive time) stays repeated.
-  days          both recordings are read MARGIN past each end of the day, so a message just
-                across midnight is matched against both. Which day a row is written to is
-                decided by the exchange's time where it has one and the row arrived within LATE_MS
-                of it, else by the receive time as its own machine wrote it: the same for every
-                day's merge, whatever clock offset each measured, so a row near midnight goes to
-                one day, never both or neither, and that day's read always holds it. Settled
-                funding is history fetched later, so its day is the day it was received, and it is
-                matched against SETTLE_LOOKBACK of the main recording.
+  days          a copy on time (received within LATE_MS of the exchange's time, by its own
+                machine's clock; settled funding, history fetched later, within SETTLE_LOOKBACK)
+                belongs to the day of the exchange's time, which every such copy of the message
+                shares, in both recordings and every day's merge. Both recordings are read MARGIN
+                before the day and far enough after it to hold every copy on time, so they are
+                matched across midnight. A late main copy belongs to the day it arrived; if it
+                arrived after its exchange day's read had closed and that day took the message
+                from a copy on time, it isn't written again. A late second-recording copy is
+                left out and counted. A row with no exchange time goes by the day it arrived.
   snapshots     the main recording's; a second-recording snapshot only inside a stretch where
                 the main one has no message for longer than GAP_MS, to start the book again there.
   perpetuals    funding, settled funding and liquidations are pushed by the exchange, so both
                 machines receive the same messages: a row is matched by what it says (exchange
-                time and values), each main row at most once. A row from an older recorder lacks
-                the newer columns; it matches on the others. Open interest is polled, each machine
+                time and values), each main row at most once, as many as can be (exact matches
+                first among those). A row from an older recorder lacks the newer columns; it
+                matches on the others. Open interest is polled, each machine
                 at its own times, so readings never match: the second recording's are taken only
                 where the main one has none for longer than OI_GAP_MS, the same rule as for
                 snapshots.
@@ -93,8 +97,8 @@ from .venues import NO_IDS, PERPS, SPOT_PAPER, canonical_series, native_symbol, 
 GAP_MS = 5_000          # no main-recording message for this long: a stretch the second may restart
 MARGIN = timedelta(minutes=2)    # both recordings are read this much wider than the day
 OI_GAP_MS = 60_000      # open interest: the second's readings only where the main has none this long
-LATE_MS = 60_000        # a row received this much after its exchange time belongs to its receive day
-SETTLE_LOOKBACK = timedelta(days=4)   # settled funding: history, fetched days later, matched this far back
+LATE_MS = 60_000        # a copy received within this of its exchange time is on time: its exchange day's
+SETTLE_LOOKBACK = timedelta(days=4)   # settled funding, history fetched days later: on time within this
 
 # perpetual tables: (columns, how they are merged, the columns that say what a row is, and those
 # only newer recorders write: a row from an older file has them empty, and still matches)
@@ -112,35 +116,46 @@ def _folder(venue: str, symbol: str) -> str:
     return venue_symbol(venue, symbol) if venue in SPOT_PAPER else native_symbol(venue, symbol)
 
 
-def _read_day(root: Path, table: str, venue: str, folder: str, day: date, cols, margin=timedelta(0)):
-    """The rows received on `day`, `margin` wider on each side, each file's rows in their own
-    order. A row can be in an hour's flush file and in the day's file: across files it is kept as
-    many times as the file holding it most often has it, so the overlap counts once and a row that
-    genuinely repeats within one file (Kraken gives every row of a packet one receive time) stays.
-    Rows come back in arrival order, which decides which delivery is the first; the written order
-    of messages is the exchange's, not this one."""
+def _read_day(root: Path, table: str, venue: str, folder: str, day: date, cols, margin=timedelta(0), after=None):
+    """The rows received on `day`, `margin` earlier and `after` (default `margin`) later, each
+    file's rows in their own order. A row can be in an hour's flush file and in the day's file: the
+    day's file keeps its copy, in its place, and the flush file's copy is dropped (as many times as
+    the day's file has the row, so a row that genuinely repeats within one file, as Kraken gives
+    every row of a packet one receive time, stays repeated). A row only a flush file has (one
+    saved after the day's file was made) is placed by when it arrived. Rows come back in arrival
+    order, which decides which delivery is the first; the written order of messages is the
+    exchange's, not this one."""
     pl = _pl()
+    after = margin if after is None else after
     d0 = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) - margin
-    hours = 24 + 2 * margin.total_seconds() / 3600
+    hours = 24 + (margin + after).total_seconds() / 3600
     idx = _index(root / table / venue / folder)
     flush, daily = idx
     first, last = d0.date() - timedelta(days=1), (d0 + timedelta(hours=hours)).date() + timedelta(days=1)
     paths = list(dict.fromkeys([p for d, p in sorted(daily.items()) if first <= d <= last]
                                + [p for p in _files_for(idx, d0, hours) if p not in daily.values()]))
+    days_files = set(daily.values())
     parts = []
     for k, path in enumerate(paths):
         df = _read_hour([path], d0, cols, hours)
         if df.height:
             parts.append(df.with_columns(pl.int_range(pl.len()).over(df.columns).alias("_rep"),
                                          pl.col("timestamp_ms").cum_max().alias("_arr"),
-                                         pl.lit(k).alias("_file"), pl.int_range(pl.len()).alias("_row")))
+                                         pl.lit(k).alias("_file"), pl.int_range(pl.len()).alias("_row"),
+                                         pl.lit(path in days_files).alias("_days")))
     if not parts:
         return pl.DataFrame(schema={c: pl.Int64 for c in ("timestamp_ms",)})
+    df = pl.concat(parts, how="diagonal_relaxed")
+    same = [c for c in df.columns if c not in ("_arr", "_file", "_row", "_days")]      # the row, and which repeat
+    days_rows, flush_rows = df.filter(pl.col("_days")), df.filter(~pl.col("_days"))
+    if days_rows.height and flush_rows.height:               # the same row, nulls and all, by its hash
+        h = pl.struct(same).hash()
+        flush_rows = flush_rows.filter(~h.is_in(days_rows.select(h.alias("_h"))["_h"].implode()))
+    flush_rows = flush_rows.sort(["_arr", "_file", "_row"]).unique(subset=same, keep="first", maintain_order=True)
     # in arrival order across files (each file's own order kept: rows by the running maximum of the
     # receive time within their file), so the first copy of anything read is the first that arrived
-    df = pl.concat(parts, how="diagonal_relaxed").sort(["_arr", "_file", "_row"])
-    keep = [c for c in df.columns if c not in ("_arr", "_file", "_row")]
-    return df.unique(subset=keep, keep="first", maintain_order=True).drop("_rep", "_arr", "_file", "_row")
+    df = pl.concat([x for x in (days_rows, flush_rows) if x.height], how="diagonal_relaxed").sort(["_arr", "_file", "_row"])
+    return df.drop("_rep", "_arr", "_file", "_row", "_days")
 
 
 def _has_time():
@@ -203,20 +218,87 @@ def _quiet(main_times: list, t: int, gap_ms: int) -> bool:
     return (before is None or t - before > gap_ms) and (after is None or after - t > gap_ms)
 
 
-def _owner(d0: int, by_exchange_time: bool = True):
-    """Which day a row belongs to, decided the same whichever day's merge asks: the exchange's time
-    where there is one and the row arrived within LATE_MS of it (both recordings agree on it), else
-    the receive time as that machine wrote it (_recv, before any clock shift, which differs from one
-    day's merge to the next). So a row near midnight goes to one day, never both and never neither,
-    and that day's read, MARGIN wide, always holds it."""
+DAY_MS = 86_400_000
+
+
+def _late_ms(table: str) -> int:
+    """How long after its exchange time a copy can arrive and still count as on time."""
+    return int(SETTLE_LOOKBACK.total_seconds() * 1000) if table == "funding_settlements" else LATE_MS
+
+
+def _after(table: str) -> timedelta:
+    """How far past the day's end its read goes: far enough to hold every copy on time for the day."""
+    return max(MARGIN, timedelta(milliseconds=_late_ms(table)))
+
+
+def _on_time(late_ms: int):
+    """The copy arrived within late_ms of the exchange's time (by its own machine's clock, _recv)."""
     pl = _pl()
-    t = pl.col("_recv")
-    if by_exchange_time:
-        # a row that arrived late (more than LATE_MS after its exchange time) goes by when it arrived:
-        # a day's read covers its own day MARGIN wide, so it may never see a row that late
-        prompt = (pl.col("_recv") - pl.col("exchange_ts")).abs() <= LATE_MS
-        t = pl.when(_has_time() & prompt).then(pl.col("exchange_ts")).otherwise(t)
-    return (t >= d0) & (t < d0 + 86_400_000)
+    return _has_time() & ((pl.col("_recv") - pl.col("exchange_ts")).abs() <= late_ms)
+
+
+def _in(t, d0: int):
+    return (t >= d0) & (t < d0 + DAY_MS)
+
+
+def _owner(d0: int, late_ms: int = LATE_MS):
+    """The day a main-recording row belongs to: a copy on time belongs to its exchange time's day,
+    which every copy on time of the message shares; a late one, or one with no exchange time, to
+    the day it arrived (_recv, as its own machine wrote it). The same whichever day's merge asks."""
+    pl = _pl()
+    t = pl.when(_on_time(late_ms)).then(pl.col("exchange_ts")).otherwise(pl.col("_recv"))
+    return _in(t, d0)
+
+
+def _second_owner(d0: int, late_ms: int = LATE_MS):
+    """The second recording's rows a day takes: copies on time, by their exchange time's day. A late
+    copy is left out (and counted): it can't be matched against the main recording's copy, which
+    may be on another day."""
+    pl = _pl()
+    return _on_time(late_ms) & _in(pl.col("exchange_ts"), d0)
+
+
+def _written_on_time(main, second, table, venue, folder, day, cols, late_ms, key):
+    """The messages `day`'s merge takes from copies on time, in either recording: the keys a late
+    main copy, arriving after that merge's read had closed, must not be written again for."""
+    pl = _pl()
+    d0 = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp() * 1000)
+    found = []
+    for root in (main, second):
+        df = _read_day(root, table, venue, folder, day, cols, MARGIN, _after(table))
+        if not df.height or "exchange_ts" not in df.columns or any(k not in df.columns for k in key):
+            continue
+        df = df.with_columns(pl.col("timestamp_ms").alias("_recv")).filter(_second_owner(d0, late_ms))
+        found.append(df.select(key).drop_nulls())
+    return pl.concat(found, how="vertical_relaxed").unique() if found else None
+
+
+def _drop_written_late(df, root_main, root_second, table, venue, folder, cols, late_ms, key):
+    """A main copy that arrived after its exchange day's read had closed is dropped when that day's
+    merge already took the message from a copy on time (the second recording's, or the main's own
+    earlier delivery). Returns (rows, how many were dropped)."""
+    pl = _pl()
+    if not df.height or "exchange_ts" not in df.columns:
+        return df, 0
+    after_ms = int(_after(table).total_seconds() * 1000)
+    ex = pl.col("exchange_ts").cast(pl.Int64)
+    end = (ex // DAY_MS + 1) * DAY_MS
+    gone = _has_time() & ~_on_time(late_ms) & (pl.col("_recv") >= end + after_ms)
+    for k in key:
+        gone = gone & pl.col(k).is_not_null()
+    df = df.with_row_index("_ri")
+    late = df.filter(gone)
+    if not late.height:
+        return df.drop("_ri"), 0
+    drop = []
+    for ms in sorted(set(late.select(ex // DAY_MS).to_series().to_list())):
+        e = datetime.fromtimestamp(ms * DAY_MS / 1000, timezone.utc).date()
+        keys = _written_on_time(root_main, root_second, table, venue, folder, e, cols, late_ms, key)
+        if keys is not None and keys.height:
+            these = late.filter((ex // DAY_MS) == ms)
+            keys = keys.with_columns([pl.col(k).cast(these.schema[k]) for k in key])
+            drop += these.join(keys, on=key, how="semi")["_ri"].to_list()
+    return df.filter(~pl.col("_ri").is_in(drop)).drop("_ri"), len(drop)
 
 
 def _match_rows(main_df, second_df, core, extra):
@@ -236,22 +318,57 @@ def _match_rows(main_df, second_df, core, extra):
     for i, row in enumerate(rows):                            # no exchange time: can't be matched, left out
         if row[0] is None or row[0] <= 0:                     # exchange_ts is core's first column
             keep[i] = False
-    loose = lambda e, x: all(a is None or b is None or a == b for a, b in zip(e, x, strict=True))  # noqa: E731
-    # first every exact match in the group, then the loose ones among what is left: an older row
-    # taking a newer one's only exact partner first would leave that newer row unmatched
-    for match in (lambda e, x: e == x, loose):
-        for i, row in enumerate(rows):
-            if not keep[i] or row[0] is None or row[0] <= 0:
-                continue
-            cands = pool.get(row[:len(core)], [])
-            hit = next((n for n, e in enumerate(cands) if match(e, row[len(core):])), None)
-            if hit is not None:
-                cands.pop(hit)                                # each main row matches once
-                keep[i] = False
+    groups = {}
     for i, row in enumerate(rows):
-        if row[0] is None or row[0] <= 0:
-            keep[i] = False
+        if keep[i]:
+            groups.setdefault(row[:len(core)], []).append(i)
+    for c, idx in groups.items():
+        for i in _assign([rows[i][len(core):] for i in idx], pool.get(c, [])):
+            keep[idx[i]] = False                              # matched: the main recording has it
     return second_df.filter(pl.Series(keep, dtype=pl.Boolean)) if rows else second_df
+
+
+def _assign(second, main) -> set:
+    """Which of `second` (tuples of the newer columns) are matched, one to one, to `main`: the most
+    matches there are, and among those the most exact ones (equal throughout); a loose match is
+    equal wherever neither is empty. Successive cheapest augmenting paths (an exact match costs 0,
+    a loose one 1), which gives the cheapest assignment for each number of matches."""
+    def cost(e, x):
+        if e == x:
+            return 0
+        return 1 if all(a is None or b is None or a == b for a, b in zip(e, x, strict=True)) else None
+    n, m = len(second), len(main)
+    c = [[cost(main[j], second[i]) for j in range(m)] for i in range(n)]
+    ms, mm = [-1] * n, [-1] * m
+    while True:
+        inf = float("inf")
+        ds, dm = [0 if ms[i] == -1 else inf for i in range(n)], [inf] * m
+        ps, pm = [-1] * n, [-1] * m
+        for _ in range(n + m + 1):                            # Bellman-Ford over the residual graph
+            moved = False
+            for i in range(n):
+                if ds[i] == inf:
+                    continue
+                for j in range(m):
+                    if c[i][j] is not None and ms[i] != j and ds[i] + c[i][j] < dm[j]:
+                        dm[j], pm[j], moved = ds[i] + c[i][j], i, True
+            for j in range(m):
+                i = mm[j]
+                if i != -1 and dm[j] != inf and dm[j] - c[i][j] < ds[i]:
+                    ds[i], ps[i], moved = dm[j] - c[i][j], j, True
+            if not moved:
+                break
+        free = [j for j in range(m) if mm[j] == -1 and dm[j] != inf]
+        if not free:
+            return {i for i in range(n) if ms[i] != -1}
+        j = min(free, key=lambda j: dm[j])
+        while True:                                           # flip the path back to a free second row
+            i = pm[j]
+            back = ps[i]                                      # the main row i was matched to, or -1
+            ms[i], mm[j] = j, i
+            if back == -1:
+                break
+            j = back
 
 
 def _merge_perp(main_df, second_df, how, core, extra):
@@ -355,7 +472,7 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
     stats = {"series": series, "day": day.isoformat()}
     d0 = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp() * 1000)
     in_day = (pl.col("timestamp_ms") >= d0) & (pl.col("timestamp_ms") < d0 + 86_400_000)
-    owned = _owner(d0)
+    owned, second_owned, arrived = _owner(d0), _second_owner(d0), _in(pl.col("_recv"), d0)
 
     tables = ["depth", "snapshots", "trades", *(PERP_TABLES if venue in PERPS else ())]
     for table in tables:                    # a table folder linked into an input would be written over
@@ -364,8 +481,8 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
             if out.exists() and (src / table / venue / folder).exists() and _same_place(out, src / table / venue / folder):
                 raise ValueError(f"{out} is the input folder {src / table / venue / folder}: write the merge somewhere else")
 
-    def read(root, table, cols, margin=MARGIN):
-        df = _read_day(root, table, venue, folder, day, cols, margin)
+    def read(root, table, cols):
+        df = _read_day(root, table, venue, folder, day, cols, MARGIN, _after(table))
         if df.height and table != "snapshots" and "exchange_ts" not in df.columns:
             raise ValueError(f"{root}: the {table} files for {series} on {day} have no exchange_ts column "
                              f"(recorded before 0.9.0?); the merge needs the exchange's time")
@@ -375,8 +492,9 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
     # both read MARGIN wider than the day, so a message just across midnight is matched against both
     md = read(main, "depth", DEPTH_COLS)
     sd = read(second, "depth", DEPTH_COLS)
-    # on the one day its own receive time falls on (owned falls back to it), whatever the offset
-    stats["rows_second_without_time"] = sd.filter(~_has_time() & owned).height if sd.height else 0
+    # counted on the one day each arrived on, by its own clock, whatever the offset
+    stats["rows_second_without_time"] = sd.filter(~_has_time() & arrived).height if sd.height else 0
+    stats["rows_second_late"] = sd.filter(_has_time() & ~_on_time(LATE_MS) & arrived).height if sd.height else 0
     if by_rows:
         msg = ["last_update_id", "timestamp_ms"]                     # what one message is
         md = _row_keys(md) if md.height else md
@@ -390,7 +508,7 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
     stats["clock_offset_ms"] = offset
     shift = offset or 0
     if sd.height:
-        sd = sd.with_columns(pl.col("timestamp_ms") + shift).filter(owned)
+        sd = sd.with_columns(pl.col("timestamp_ms") + shift).filter(second_owned)
     if by_rows:
         have = set(md["_key"].drop_nulls().to_list()) if md.height else set()
         extra = sd.filter(pl.col("_key").is_not_null() & ~pl.col("_key").is_in(list(have))) if sd.height else sd
@@ -399,18 +517,33 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
         have = md.select(BOOK_KEY).unique() if md.height else None
         extra = sd.join(have, on=BOOK_KEY, how="anti") if sd.height and have is not None else sd
     md = md.filter(owned) if md.height else md
+    md, stats["rows_main_late_written_before"] = _drop_written_late(
+        md, main, second, "depth", venue, folder, DEPTH_COLS, LATE_MS,
+        ["last_update_id", "side", "price", "quantity"] if by_rows else BOOK_KEY)
     if not by_rows:
         # the exchange's order; a main row with no exchange time stays where it arrived, after the one before it
         if md.height:
-            # with no timed row at all, the receive time; rows without one come after the timed row
-            # they inherit from, in the order they arrived
+            # a row without an exchange time goes after the timed row it arrived behind; before the
+            # first timed row, if it arrived before any; by the receive time if none has one. All
+            # the rows of one such message (one id, one receive time, arrived together) share one
+            # arrival number, so it stays one message
+            timed = pl.when(_has_time()).then(pl.col("exchange_ts"))
+            untimed = ~_has_time()
+            new = ((pl.col("last_update_id") != pl.col("last_update_id").shift())
+                   | (pl.col("_recv") != pl.col("_recv").shift()) | (untimed != untimed.shift())).fill_null(True)
+            md = md.with_columns(new.cum_sum().cast(pl.Int64).alias("_msg"), timed.forward_fill().is_null().alias("_lead"))
             md = md.with_columns(
-                pl.when(_has_time()).then(pl.col("exchange_ts")).forward_fill().backward_fill()
-                .fill_null(pl.col("_recv")).alias("_ord_ts"),
-                pl.when(_has_time()).then(0).otherwise(pl.int_range(1, pl.len() + 1)).alias("_tie"))
+                timed.forward_fill().backward_fill().fill_null(pl.col("_recv")).alias("_ord_ts"),
+                pl.when(_has_time()).then(0)
+                .when(pl.col("_lead")).then(pl.col("_msg") - pl.col("_msg").max() - 1)
+                .otherwise(pl.col("_msg")).alias("_tie")).drop("_msg", "_lead")
         if extra.height:
             extra = extra.with_columns(pl.col("exchange_ts").alias("_ord_ts"), pl.lit(0).alias("_tie"))
-    stats["messages_main"] = md.select(msg).n_unique() if md.height else 0
+    if by_rows or not md.height:
+        stats["messages_main"] = md.select(msg).n_unique() if md.height else 0
+    else:                                       # untimed messages by their arrival number, never collapsed
+        stats["messages_main"] = (md.filter(_has_time()).select(BOOK_KEY).n_unique()
+                                  + md.filter(~_has_time()).select("_tie").n_unique())
     stats["messages_second"] = extra.select(msg).n_unique() if extra.height else 0
     if by_rows:
         stats["counter_restarts"] = stats["breaks_main"] = None
@@ -456,9 +589,12 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
     stats["trades_second"] = stats["trades_second_without_id"] = 0
     seen = set(mt["trade_id"].drop_nulls().to_list()) if mt.height else set()
     mt = mt.filter(owned) if mt.height else mt
+    mt, stats["trades_main_late_written_before"] = _drop_written_late(
+        mt, main, second, "trades", venue, folder, TRADE_COLS, LATE_MS, ["trade_id"])
     trades = mt.with_columns(pl.lit("main").alias("source")) if mt.height else pl.DataFrame()
+    stats["trades_second_late"] = st.filter(_has_time() & ~_on_time(LATE_MS) & arrived).height if st.height else 0
     if st.height:
-        st = st.with_columns(pl.col("timestamp_ms") + shift).filter(owned)
+        st = st.with_columns(pl.col("timestamp_ms") + shift).filter(second_owned)
         stats["trades_second_without_id"] = st.filter(pl.col("trade_id").is_null()).height
         add = st.filter(pl.col("trade_id").is_not_null() & ~pl.col("trade_id").is_in(list(seen)))
         stats["trades_second"] = add.height
@@ -472,20 +608,31 @@ def merge_series(main: str | Path, second: str | Path, dest: str | Path, series:
     perps = {}
     if venue in PERPS:
         for table, (cols, how, core, extra_cols) in PERP_TABLES.items():
-            # settled funding is history: the main's copy can have arrived days before the second's
-            mp = read(main, table, cols, SETTLE_LOOKBACK if table == "funding_settlements" else MARGIN)
+            # both read far enough past the day for every copy on time (settled funding is history,
+            # fetched up to SETTLE_LOOKBACK after the payment)
+            late = _late_ms(table)
+            mp = read(main, table, cols)
             sp = read(second, table, cols)
             mp = mp if "exchange_ts" in mp.columns else pl.DataFrame()      # _read_day's empty frame
             sp = sp if "exchange_ts" in sp.columns else pl.DataFrame()
+            stats[f"{table}_second_without_time"] = sp.filter(arrived & ~_has_time()).height if sp.height else 0
+            stats[f"{table}_second_late"] = sp.filter(arrived & _has_time() & ~_on_time(late)).height if sp.height else 0
             if sp.height:
-                sp = sp.with_columns(pl.col("timestamp_ms") + shift)
-            # settlements are history fetched later: their day is when they were received
-            own = _owner(d0, by_exchange_time=(table != "funding_settlements"))
-            merged = _merge_perp(mp, sp, how, core, extra_cols)          # both wide: matched across midnight
-            perps[table] = merged.filter(own).drop("_recv") if merged.height else merged
-            stats[f"{table}_main"] = mp.filter(own).height if mp.height else 0
+                sp = sp.with_columns(pl.col("timestamp_ms") + shift).filter(_second_owner(d0, late))
+            # the second's rows of the day are matched against every main row read: across midnight too
+            merged = _merge_perp(mp, sp, how, core, extra_cols)
+            if merged.height:
+                merged = merged.filter((pl.col("source") == "second") | _owner(d0, late))
+                dropped = 0
+                if how == "content":
+                    merged, dropped = _drop_written_late(merged, main, second, table, venue, folder, cols, late, core)
+                stats[f"{table}_main_late_written_before"] = dropped
+                merged = merged.drop("_recv")
+            else:
+                stats[f"{table}_main_late_written_before"] = 0
+            perps[table] = merged
+            stats[f"{table}_main"] = perps[table].filter(pl.col("source") == "main").height if merged.height else 0
             stats[f"{table}_second"] = perps[table].filter(pl.col("source") == "second").height if merged.height else 0
-            stats[f"{table}_second_without_time"] = sp.filter(own & ~_has_time()).height if sp.height else 0
 
     for table, df in (("depth", depth), ("snapshots", snaps), ("trades", trades), *perps.items()):
         _write(df, dest / table / venue / folder / f"{day.isoformat()}.parquet")

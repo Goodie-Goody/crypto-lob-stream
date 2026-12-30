@@ -937,9 +937,9 @@ def test_the_output_folder_cannot_be_an_input(tmp_path):
             merge_series(tmp_path / "main", tmp_path / "second", dest, "binance.BTCUSDT", DAY)
 
 
-def test_a_settlement_fetched_later_is_written_on_the_day_it_was_received(tmp_path):
-    """Binance's settlement history is fetched days after: a 16:00 17 December settlement received at
-    01:00 on the 18th goes to the 18th, once, not to neither day."""
+def test_a_settlement_fetched_later_is_written_on_its_payment_day(tmp_path):
+    """Binance's settlement history is fetched days after: a 15:00 17 December settlement received at
+    01:00 on the 18th goes to the 17th, its payment's day, once, not to neither day nor both."""
     w = ("binance_futures", "BTCUSDT")
     prev = date(2026, 12, 17)
     settle = {"timestamp_ms": T0, "exchange_ts": T0 - 9 * 3_600_000, "exchange": "binance_futures",
@@ -950,7 +950,7 @@ def test_a_settlement_fetched_later_is_written_on_the_day_it_was_received(tmp_pa
         merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", d)
         f = tmp_path / "merged" / "funding_settlements" / "binance_futures" / "BTCUSDT" / f"{d}.parquet"
         found += pl.read_parquet(f).height if f.exists() else 0
-        assert f.exists() == (d == DAY)
+        assert f.exists() == (d == prev)
     assert found == 1
 
 
@@ -1047,7 +1047,7 @@ def test_the_merge_uses_no_join_option_newer_than_polars_1_0():
 
 def test_a_settlement_the_main_got_days_earlier_isnt_added_again(tmp_path):
     """The main fetched the 17 December settlement on the 18th; the second's first fetch was on the
-    19th. The 19th's merge finds the main's copy and adds nothing."""
+    19th. Both copies belong to the 17th, whose merge reads far enough ahead to find both: one row."""
     w = ("binance_futures", "BTCUSDT")
     nxt = date(2026, 12, 19)
     s = {"exchange_ts": T0 - 9 * 3_600_000, "exchange": "binance_futures", "asset": "BTCUSDT",
@@ -1055,7 +1055,7 @@ def test_a_settlement_the_main_got_days_earlier_isnt_added_again(tmp_path):
     _put(tmp_path / "main", "funding_settlements", [{**s, "timestamp_ms": T0}], where=w)
     _put(tmp_path / "second", "funding_settlements", [{**s, "timestamp_ms": MID + 3_600_000}], day=nxt, where=w)
     total = 0
-    for d in (DAY, nxt):
+    for d in (date(2026, 12, 17), DAY, nxt):
         merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", d)
         f = tmp_path / "merged" / "funding_settlements" / "binance_futures" / "BTCUSDT" / f"{d}.parquet"
         total += pl.read_parquet(f).height if f.exists() else 0
@@ -1070,3 +1070,136 @@ def test_an_untimed_row_follows_its_predecessor_even_when_the_clocks_differ(tmp_
     _put(tmp_path / "main", "depth", rows)
     stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
     assert _ids(tmp_path / "merged") == [1, 2, 3] and stats["counter_restarts"] == 0
+
+
+# ── review round 5 ───────────────────────────────────────────────────────────────────────────────────
+
+def test_a_repeat_after_a_clock_step_isnt_taken_as_the_first_delivery_from_an_overlapping_flush(tmp_path):
+    """The day's file: id 5 at T+100, 6 at T+200, then 5 again at T+50 (the clock stepped back). A
+    flush file holds that last row too. The day's file keeps it in its place: 5 is first at T+100."""
+    folder = tmp_path / "main" / "depth" / "binance" / "BTCUSDT"
+    folder.mkdir(parents=True)
+    repeat = _msg(T0 + 50, 5, ex=T0 + 95)
+    pl.DataFrame([_msg(T0 + 100, 5, ex=T0 + 95), _msg(T0 + 200, 6, ex=T0 + 195), repeat]).write_parquet(
+        folder / f"{DAY}.parquet")
+    pl.DataFrame([repeat]).write_parquet(folder / "2026-12-18-010000.parquet")
+    merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance.BTCUSDT", DAY)
+    got = _read(tmp_path / "merged", "depth")
+    assert got["last_update_id"].to_list() == [5, 6]
+    assert got.filter(pl.col("last_update_id") == 5)["timestamp_ms"].item() == T0 + 100
+
+
+def test_older_rows_are_matched_so_that_the_most_main_rows_are_used(tmp_path):
+    """Main: a partial fill and a full fill, alike otherwise. Second: an older row with no status, and
+    one with no order type. Neither is exact; matching the first to the partial fill first would
+    leave the second unmatched. The most matches there are: both, nothing added."""
+    w = ("binance_futures", "BTCUSDT")
+    core = {"exchange": "binance_futures", "asset": "BTCUSDT", "exchange_ts": T0, "side": "sell", "price": 100.0,
+            "quantity": 1.0, "time_in_force": "IOC", "avg_price": 100.0, "last_filled_qty": 1.0, "filled_qty_cum": 1.0}
+    main = [{**core, "order_type": "LIMIT", "order_status": "PARTIALLY_FILLED", "timestamp_ms": T0 + 3},
+            {**core, "order_type": "LIMIT", "order_status": "FILLED", "timestamp_ms": T0 + 4}]
+    second = [{**core, "order_type": "LIMIT", "order_status": None, "timestamp_ms": T0 + 3},
+              {**core, "order_type": None, "order_status": "PARTIALLY_FILLED", "timestamp_ms": T0 + 4}]
+    _put(tmp_path / "main", "liquidations", main, where=w)
+    _put(tmp_path / "second", "liquidations", second, where=w)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", DAY)
+    assert stats["liquidations_second"] == 0
+
+
+def test_a_main_row_without_an_exchange_time_at_the_start_stays_first(tmp_path):
+    """Main ids 1 (no exchange time), 2, 3: still 1, 2, 3, no restart."""
+    w = ("bybit", "BTCUSDT")
+    _put(tmp_path / "main", "depth", [{**_msg(T0 + 100, 1), "exchange_ts": None}, _msg(T0 + 200, 2), _msg(T0 + 300, 3)],
+         where=w)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", DAY)
+    assert _ids(tmp_path / "merged", w) == [1, 2, 3] and stats["counter_restarts"] == 0 and stats["breaks_main"] == 0
+
+
+def test_the_levels_of_one_message_without_an_exchange_time_stay_one_message(tmp_path):
+    """One Bybit message, a bid and an ask, no exchange time: one message, no break."""
+    w = ("bybit", "BTCUSDT")
+    bid = {**_msg(T0 + 100, 1), "exchange_ts": None}
+    _put(tmp_path / "main", "depth", [bid, {**bid, "side": "ask", "price": 101.0}], where=w)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", DAY)
+    assert stats["messages_main"] == 1 and stats["breaks_main"] == 0 and stats["breaks_merged"] == 0
+
+
+def test_repeated_messages_without_exchange_times_are_each_counted(tmp_path):
+    """Main 1, 2, 1, 2, no exchange times, each received at its own time: four messages written, four counted."""
+    w = ("bybit", "BTCUSDT")
+    rows = [{**_msg(T0 + 100 * k, i, first=i), "exchange_ts": None} for k, i in enumerate((1, 2, 1, 2))]
+    _put(tmp_path / "main", "depth", rows, where=w)
+    stats = merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", DAY)
+    assert _ids(tmp_path / "merged", w) == [1, 2, 1, 2] and stats["messages_main"] == 4
+
+
+def test_a_message_one_recording_got_late_is_written_once_across_both_days(tmp_path):
+    """Sent at 23:59:59.000 on the 18th. The second got it at 23:59:59.100, on time; the main at
+    00:03:00 on the 19th, after the 18th's read had closed. The 18th writes the second's copy, and
+    the 19th doesn't write the main's again: one row across both days."""
+    nxt = date(2026, 12, 19)
+    w = ("bybit", "BTCUSDT")
+    ex = MID - 1000
+    _put(tmp_path / "second", "depth", [_msg(ex + 100, 7, first=7, ex=ex)], where=w)
+    _put(tmp_path / "main", "depth", [_msg(MID + 180_000, 7, first=7, ex=ex)], day=nxt, where=w)
+    found, stats = [], []
+    for d in (DAY, nxt):
+        stats.append(merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", d))
+        f = tmp_path / "merged" / "depth" / "bybit" / "BTCUSDT" / f"{d}.parquet"
+        found += pl.read_parquet(f)["source"].to_list() if f.exists() else []
+    assert found == ["second"] and stats[1]["rows_main_late_written_before"] == 1
+
+
+def test_a_late_main_copy_is_kept_when_nothing_else_has_the_message(tmp_path):
+    """Only the main got it, late: written once, on the day it arrived."""
+    nxt = date(2026, 12, 19)
+    w = ("bybit", "BTCUSDT")
+    _put(tmp_path / "main", "depth", [_msg(MID + 180_000, 7, first=7, ex=MID - 1000)], day=nxt, where=w)
+    for d in (DAY, nxt):
+        merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", d)
+    assert not (tmp_path / "merged" / "depth" / "bybit" / "BTCUSDT" / f"{DAY}.parquet").exists()
+    assert _ids(tmp_path / "merged", w, day=nxt) == [7]
+
+
+def test_a_second_copy_that_arrived_late_is_left_out_and_counted_once(tmp_path):
+    """The second got a message a minute and more late, and the main never: it can't be told from a
+    copy the main has on another day, so it is left out, and counted on the day it arrived."""
+    nxt = date(2026, 12, 19)
+    w = ("bybit", "BTCUSDT")
+    _put(tmp_path / "second", "depth", [_msg(MID + 180_000, 7, first=7, ex=MID - 1000)], day=nxt, where=w)
+    counts = [merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", d)
+              ["rows_second_late"] for d in (DAY, nxt)]
+    assert counts == [0, 1]
+    assert not any((tmp_path / "merged" / "depth" / "bybit" / "BTCUSDT" / f"{d}.parquet").exists() for d in (DAY, nxt))
+
+
+def test_a_trade_one_recording_got_late_is_written_once_across_both_days(tmp_path):
+    nxt = date(2026, 12, 19)
+    w = ("bybit", "BTCUSDT")
+    t = {"exchange_ts": MID - 1000, "price": 100.0, "quantity": 1.0, "side": "buy", "trade_id": "77"}
+    _put(tmp_path / "second", "trades", [{**t, "timestamp_ms": MID - 900}], where=w)
+    _put(tmp_path / "main", "trades", [{**t, "timestamp_ms": MID + 180_000}], day=nxt, where=w)
+    found = []
+    for d in (DAY, nxt):
+        merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "bybit.BTCUSDT", d)
+        f = tmp_path / "merged" / "trades" / "bybit" / "BTCUSDT" / f"{d}.parquet"
+        found += pl.read_parquet(f)["source"].to_list() if f.exists() else []
+    assert found == ["second"]
+
+
+@pytest.mark.parametrize("main_first", [True, False])
+def test_a_settlement_received_either_side_of_midnight_is_written_once(tmp_path, main_first):
+    """The 16:00 18 December settlement: one recorder fetched it at 23:57, the other at 00:03 on the
+    19th. Both copies belong to the 18th: one row across the three days."""
+    w = ("binance_futures", "BTCUSDT")
+    s = {"exchange_ts": MID - 8 * 3_600_000, "exchange": "binance_futures", "asset": "BTCUSDT",
+         "funding_rate": 1e-4, "mark_price": 100.0}
+    early, late = ("main", "second") if main_first else ("second", "main")
+    _put(tmp_path / early, "funding_settlements", [{**s, "timestamp_ms": MID - 180_000}], where=w)
+    _put(tmp_path / late, "funding_settlements", [{**s, "timestamp_ms": MID + 180_000}], day=date(2026, 12, 19), where=w)
+    total = 0
+    for d in (date(2026, 12, 17), DAY, date(2026, 12, 19)):
+        merge_series(tmp_path / "main", tmp_path / "second", tmp_path / "merged", "binance_futures.BTCUSDT", d)
+        f = tmp_path / "merged" / "funding_settlements" / "binance_futures" / "BTCUSDT" / f"{d}.parquet"
+        total += pl.read_parquet(f).height if f.exists() else 0
+    assert total == 1
