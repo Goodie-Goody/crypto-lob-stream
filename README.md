@@ -112,7 +112,7 @@ book = reconstruct(root, "binance", "BTCUSDT")
 trades = load("trades", "kraken", "BTC/USD", "2026-12-01")          # a pyarrow Table
 ```
 
-Or `crypto-lob-stream download --exchange binance --asset BTCUSDT --start 2026-12-01 --end 2026-12-03 --out ./dec1-3`. Use a folder of its own for each piece of work: `reconstruct` and the other tools read everything in the folder they are given. Needs `pip install "crypto-lob-stream[hub]"`; no Hugging Face account or token is needed, and its warning about unauthenticated requests can be ignored.
+Or `crypto-lob-stream download --exchange binance --asset BTCUSDT --start 2026-12-01 --end 2026-12-03 --out ./dec1-3`. Use a folder of its own for each piece of work: `reconstruct` and the other tools read everything in the folder they are given. Needs `pip install "crypto-lob-stream[hub]"`. Four files download at once (`--workers`, `workers=`). No Hugging Face account or token is needed, but one is used if you have it (`HF_TOKEN`, or `hf auth login`), and Hugging Face allows signed-in users more requests; without one, its warning about unauthenticated requests can be ignored.
 
 The recorder takes a snapshot only when it connects, so a day on its own may have none before the time you want: download the day before too. To check books on downloaded days, add the checkpoints: `--tables depth,snapshots,checkpoints`.
 

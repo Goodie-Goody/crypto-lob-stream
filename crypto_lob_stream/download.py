@@ -14,6 +14,10 @@ Every file is checked against the SHA-256 in that day's published manifest; a fi
 already on disk with the right checksum is not downloaded again, and one that differs
 is never replaced unless you ask. Needs ``pip install crypto-lob-stream[hub]``.
 
+Several files download at once (``workers``, default 4). The dataset is public, so no
+Hugging Face token is needed, but one is used if you have it (``HF_TOKEN``, or a saved
+``hf auth login``): Hugging Face allows signed-in users more requests.
+
 ``reconstruct``, ``export`` and the others read everything in the folder they are
 given, so download into a folder of its own for each piece of work (``dest=``): the
 shared default folder may also hold other days.
@@ -28,6 +32,8 @@ import os
 import shutil
 import tempfile
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import warnings
 from datetime import date, datetime, timedelta, timezone
@@ -45,6 +51,7 @@ PER_EXCHANGE = {"connections"}          # stored under asset "ALL", not per coin
 MARKS = ".lob-downloads"                # in dest: one small file per downloaded file, holding its checksum
 LOCK = ".lock"                          # in each staging folder, locked while its download runs
 FOLDER_LOCK = ".lob-downloads.lock"     # in dest: downloads and clear_cache() take turns on it
+WORKERS = 4                             # files downloaded at once
 
 Day = Union[str, date]
 
@@ -160,6 +167,7 @@ def download(
     repo: str = REPO,
     revision: str = "main",
     overwrite: bool = False,
+    workers: int = WORKERS,
 ) -> Path:
     """Download the days ``start`` to ``end`` (UTC, both included) of one series.
 
@@ -173,13 +181,14 @@ def download(
     in a warning. A downloaded file whose checksum doesn't match its manifest raises
     ValueError, and nothing is left at its place. A file already at the place with a
     different checksum (your own recording, compacted there, or an older revision) is
-    never replaced unless ``overwrite=True``: FileExistsError names it.
+    never replaced unless ``overwrite=True``: FileExistsError names it. ``workers`` files
+    download at once.
     """
-    root, _, _ = _download(exchange, asset, start, end, tables, dest, repo, revision, overwrite)
+    root, _, _ = _download(exchange, asset, start, end, tables, dest, repo, revision, overwrite, workers)
     return root
 
 
-def _download(exchange, asset, start, end, tables, dest, repo, revision, overwrite):
+def _download(exchange, asset, start, end, tables, dest, repo, revision, overwrite, workers=WORKERS):
     """download(), also returning the files checked against the manifest in this call, and
     which of them were already there (the right file, so not downloaded again)."""
     tables = _tables(tables)
@@ -199,7 +208,7 @@ def _download(exchange, asset, start, end, tables, dest, repo, revision, overwri
     missing_days, missing_files, checked, kept = [], [], [], []
     try:
         _download_days(exchange, asset, days, tables, root, staging, repo, revision,
-                       missing_days, missing_files, checked, kept, overwrite)
+                       missing_days, missing_files, checked, kept, overwrite, workers)
     finally:
         lock.close()                                            # always: this download no longer holds it
         try:
@@ -215,7 +224,20 @@ def _download(exchange, asset, start, end, tables, dest, repo, revision, overwri
 
 
 def _download_days(exchange, asset, days, tables, root, staging, repo, revision, missing_days, missing_files,
-                   checked, kept, overwrite):
+                   checked, kept, overwrite, workers=WORKERS):
+    """Every file is decided first, in order (already there and right, missing, or to fetch; one
+    already there that differs stops everything before a download starts). The fetches then run
+    on ``workers`` threads, each downloading and checksumming its file into the staging folder;
+    placing them stays in this thread, in order, so the folder lock (between processes) and the
+    marks work as before. At most 2 x ``workers`` files are fetched ahead of the one being placed,
+    so the staging folder never holds more than that; on an error or Ctrl+C the ones still queued
+    are cancelled. The files that were already there are checked again at the end, under the
+    folder lock: a clear_cache() running meanwhile may have removed one, which is then fetched
+    again. ``checked`` gets every file in the order asked for, whether it was already there or
+    downloaded."""
+    todo = []                                                   # (rel, want, out)
+    there = []                                                  # (rel, want, out) already right
+    ordered = []                                                # every file, in the order asked for
     for day in days:
         sums = _manifest(repo, day, revision, staging)
         if sums is None:
@@ -229,35 +251,81 @@ def _download_days(exchange, asset, days, tables, root, staging, repo, revision,
                 missing_files.append(rel)
                 continue
             out = root / rel
+            ordered.append(out)
             if out.exists():
                 if _sha(out) == want:
-                    checked.append(out)
-                    kept.append(out)
+                    there.append((rel, want, out))
                     continue
                 if not overwrite:
-                    raise FileExistsError(f"{out} is already there and differs from the published file "
-                                          f"(your own recording, or an older revision?). Move it away, "
-                                          f"or pass overwrite=True to replace it.")
-            got_path = _fetch(repo, f"{PREFIX}/{rel}", revision, staging)
-            got = _sha(got_path)
-            if got != want:
-                got_path.unlink(missing_ok=True)
-                raise ValueError(f"{rel}: checksum {got} does not match the manifest's {want}")
-            out.parent.mkdir(parents=True, exist_ok=True)
-            with _folder_lock(root):                            # mark and place as one step for clear_cache()
-                mark = _mark(root, rel, want)                   # before placing: no untracked file
-                try:
-                    if overwrite:
-                        os.replace(got_path, out)
-                        placed = True
-                    else:
-                        placed = _place_new(got_path, out, want)
-                except BaseException:
-                    mark.unlink(missing_ok=True)
-                    raise
-                if not placed:                                  # an identical file got there first: not ours
-                    mark.unlink(missing_ok=True)
-            checked.append(out)
+                    raise _differs(out)
+            todo.append((rel, want, out))
+
+    def fetch(job):
+        rel, want, _ = job
+        got_path = _fetch(repo, f"{PREFIX}/{rel}", revision, staging)
+        return got_path, _sha(got_path)
+
+    def place(rel, want, out, got_path, got):
+        if got != want:
+            got_path.unlink(missing_ok=True)
+            raise ValueError(f"{rel}: checksum {got} does not match the manifest's {want}")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with _folder_lock(root):                                # mark and place as one step for clear_cache()
+            mark = _mark(root, rel, want)                       # before placing: no untracked file
+            try:
+                if overwrite:
+                    os.replace(got_path, out)
+                    placed = True
+                else:
+                    placed = _place_new(got_path, out, want)
+            except BaseException:
+                mark.unlink(missing_ok=True)
+                raise
+            if not placed:                                      # an identical file got there first: not ours
+                mark.unlink(missing_ok=True)
+
+    n = max(1, int(workers))
+    with ThreadPoolExecutor(n) as pool:
+        ahead = deque()
+        jobs = iter(todo)
+        try:
+            for job in jobs:                                    # start the first 2 x workers
+                ahead.append((job, pool.submit(fetch, job)))
+                if len(ahead) >= 2 * n:
+                    break
+            while ahead:
+                job, fut = ahead.popleft()
+                place(*job, *fut.result())
+                nxt = next(jobs, None)                          # one placed, one more started
+                if nxt is not None:
+                    ahead.append((nxt, pool.submit(fetch, nxt)))
+        except BaseException:
+            for _, fut in ahead:                                # the queued ones don't start; running ones finish
+                fut.cancel()
+            raise
+
+    # the files that were there: still there and still right, or fetched again
+    again = []
+    if there:
+        with _folder_lock(root):
+            for rel, want, out in there:
+                if not out.exists():
+                    again.append((rel, want, out))
+                elif _sha(out) == want:
+                    kept.append(out)
+                elif not overwrite:
+                    raise _differs(out)
+                else:
+                    again.append((rel, want, out))
+    for job in again:                                           # placed files are checked as they land
+        place(*job, *fetch(job))
+    checked.extend(ordered)                                     # only once every file is verified and placed
+
+
+def _differs(out):
+    return FileExistsError(f"{out} is already there and differs from the published file "
+                           f"(your own recording, or an older revision?). Move it away, "
+                           f"or pass overwrite=True to replace it.")
 
 
 @contextmanager
@@ -402,6 +470,7 @@ def load(
     dest: Union[str, Path, None] = None,
     repo: str = REPO,
     revision: str = "main",
+    workers: int = WORKERS,
 ) -> pa.Table:
     """One table of one series over ``start`` to ``end``, as a pyarrow Table (downloaded
     first if needed). ``.to_pandas()`` or ``polars.from_arrow()`` turn it into a frame.
@@ -409,10 +478,10 @@ def load(
 
     Only published files, checked against the manifest, are read: a day that wasn't
     published is left out (with a warning) even if a file of yours is at its place. To
-    read your own recordings, read their files directly."""
+    read your own recordings, read their files directly. ``workers`` files download at once."""
     if table not in TABLES:
         raise ValueError(f"unknown table {table!r}; choose from {list(TABLES)}")
-    _, files, _ = _download(exchange, asset, start, end, (table,), dest, repo, revision, False)
+    _, files, _ = _download(exchange, asset, start, end, (table,), dest, repo, revision, False, workers)
     if not files:
         raise FileNotFoundError(f"no published {table} for {exchange} {asset} from {start} to {end or start}")
     parts = [pq.read_table(f) for f in files]
