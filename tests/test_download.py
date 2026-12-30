@@ -829,8 +829,10 @@ def test_an_error_cancels_the_fetches_still_queued(tmp_path, repo, monkeypatch):
     second_running, cancelled = threading.Event(), threading.Event()
 
     def cancel(self):
-        cancelled.set()
-        return real_cancel(self)
+        done = real_cancel(self)                   # the running 2nd can't be cancelled: only a queued one
+        if done:
+            cancelled.set()                        # release the held fetches only once one really is
+        return done
     monkeypatch.setattr(Future, "cancel", cancel)
 
     def fetch(repo_id, path, revision, staging):
