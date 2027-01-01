@@ -167,7 +167,8 @@ class _Timeline:
         self.idx, self.stats = idx, stats
         self.recorder, self.last_seq, self.carry = None, None, None
         self.day, self.msgs, self.files = None, None, {"depth": [], "snapshots": []}
-        self._read = set()                   # every file a day's read has looked at
+        self._read = set()                   # every file a day's read has looked at, or counted as missed
+        self._ranges = {}                    # file_seq_range of each file, read once (statistics only)
         stats.setdefault("clock_beyond_margin", 0)
 
     def _day_files(self, d: date) -> dict:
@@ -214,22 +215,28 @@ class _Timeline:
         self._outside(d, m["seq"].min())
         self._read |= set(self.files["depth"] + self.files["snapshots"])
 
+    def _range(self, f):
+        if f not in self._ranges:
+            self._ranges[f] = file_seq_range(f)
+        return self._ranges[f]
+
     def _outside(self, d: date, first_seq: int):
-        """Files named in the day before the day's read (which starts SEQ_MARGIN before the day),
-        read by no earlier day, that hold numbers after the day's first: their messages arrived during
-        the day, after the clock went back further than SEQ_MARGIN, so their names put them before it,
-        and weren't read. Counted and logged. Files named after the day's read are the next days',
-        which rightly hold higher numbers. A clock set back by more than a day isn't looked for."""
+        """Files named before the day's read (which starts SEQ_MARGIN before the day), however long
+        before, read or counted by no earlier day, that hold numbers after the day's first: their
+        messages arrived during the day, after the clock went back further than SEQ_MARGIN, so their
+        names put them before it, and weren't read. Counted (each file once) and logged. Older files
+        hold lower numbers, as numbers only rise, so they are passed over by their statistics alone;
+        files named after the day's read are the next days', which rightly hold higher numbers."""
         pl = _pl()
         start = datetime(d.year, d.month, d.day, tzinfo=timezone.utc) - SEQ_MARGIN
-        earlier = {p for t in ("depth", "snapshots") for when, p in self.idx[t][0]
-                   if start - timedelta(days=1) <= when < start}
+        earlier = {p for t in ("depth", "snapshots") for when, p in self.idx[t][0] if when < start}
         missed = 0
         for f in earlier - self._read - set(self.files["depth"] + self.files["snapshots"]):
-            r = file_seq_range(f)
+            r = self._range(f)
             if r is not None and r[0] == self.recorder and r[2] > first_seq:
                 missed += pl.scan_parquet(f).filter(pl.col("seq") > first_seq).select(
                     pl.col("seq").n_unique()).collect().item()
+                self._read.add(f)
         if missed:
             self.stats["clock_beyond_margin"] += missed
             logger.warning(f"{self.stats.get('series')} {d}: {missed} messages received after the clock went back "
@@ -256,7 +263,7 @@ class _Timeline:
         """The day's files of a table that can hold numbers in the range, by their stored statistics."""
         out = []
         for f in self.files[table]:
-            r = file_seq_range(f)
+            r = self._range(f)
             if r is None or (r[0] == self.recorder and r[1] <= rng[1] and r[2] >= rng[0]):
                 out.append(f)
         return out

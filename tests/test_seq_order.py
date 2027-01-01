@@ -459,3 +459,17 @@ def test_a_reservation_asks_macos_for_a_full_sync(tmp_path, monkeypatch):
     monkeypatch.setattr(fcntl, "fcntl", lambda fd, op, *a: asked.append(op))
     sequence._write_synced(tmp_path / "x", "1\n")
     assert asked == [51, 51]                              # the file, then its folder
+
+
+
+def test_a_clock_set_back_days_still_has_its_missed_messages_counted(tmp_path):
+    """Message 3 came after 1 and 2, but the clock had been reset to 16 December: its file is named
+    three days before the export, far outside the day's read. It is counted, once."""
+    cap = tmp_path / "cap"
+    _snap(cap, "coinbase", "BTC-USD", "2026-12-19-000500", T + 5 * M, 0, [("bid", 50.0, 1.0)])
+    _depth(cap, "coinbase", "BTC-USD", "2026-12-19-000600", [
+        {"ts": T + 6 * M, "seq": 1, "price": 1.0}, {"ts": T + 6 * M + 1, "seq": 2, "price": 2.0}])
+    _depth(cap, "coinbase", "BTC-USD", "2026-12-16-120000", [{"ts": T - 3 * 1440 * M + 720 * M, "seq": 3, "price": 3.0}])
+    _depth(cap, "coinbase", "BTC-USD", "2026-12-15-120000", [{"ts": T - 4 * 1440 * M, "seq": 0, "price": 0.5}])  # older
+    st, _ = _export(tmp_path)
+    assert st["clock_beyond_margin"] == 1
