@@ -43,7 +43,8 @@ DEPTH_SCHEMA = pa.schema([
     ("quantity",        pa.float64()),
     ("first_update_id", pa.int64()),
     ("last_update_id",  pa.int64()),
-    ("arrival_us",      pa.int64()),    # arrival order shared with snapshots (0.16.0 on; see streamer)
+    ("seq",             pa.int64()),    # arrival order, shared with snapshots (0.16.0 on; see sequence.py)
+    ("recorder",        pa.string()),   # whose seq it is: rows of one recorder only are ordered by it
 ])
 
 SNAPSHOT_SCHEMA = pa.schema([
@@ -54,7 +55,8 @@ SNAPSHOT_SCHEMA = pa.schema([
     ("price",          pa.float64()),
     ("quantity",       pa.float64()),
     ("last_update_id", pa.int64()),
-    ("arrival_us",     pa.int64()),     # arrival order shared with depth (0.16.0 on)
+    ("seq",            pa.int64()),     # arrival order, shared with depth (0.16.0 on)
+    ("recorder",       pa.string()),
 ])
 
 # Emitted by LOBStreamer's gap detector (see streamer.py) when a depth
