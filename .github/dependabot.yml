@@ -1,8 +1,10 @@
 # Once a week, one pull request for the GitHub actions and one for the package's dependencies,
 # each with every update together. The actions are pinned to exact commits; Dependabot updates those too.
-# It never raises a minimum version: pyproject.toml's ranges say what users may install, so they are only
-# widened to let a new version in, and tests.in's are the same ranges, so only the locks change. Raising
-# them once put numpy 2.5 in the Python 3.11 lock, where it does not install.
+# It never raises a minimum version: pyproject.toml's ranges say what users may install, and tests.in's are
+# the same ranges, so only the locks change. Raising them once put numpy 2.5 in the Python 3.11 lock, where
+# it does not install. pip has no "widen" (Dependabot refused the whole file over it), and
+# "increase-if-necessary" replaces a range a new major version falls outside, raising its minimum: so
+# lockfile-only, and a range is widened by hand when a new major version is wanted.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -14,7 +16,7 @@ updates:
         patterns: ["*"]
   - package-ecosystem: pip
     directory: /
-    versioning-strategy: widen
+    versioning-strategy: lockfile-only
     schedule:
       interval: weekly
     groups:
