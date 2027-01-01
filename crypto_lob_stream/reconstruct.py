@@ -21,6 +21,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from .sequence import UNKNOWN, file_numbering, file_seq_range, one_numbering as _one_numbering, row_seq, seq_after
+
 DOCS_URL = "https://github.com/Goodie-Goody/crypto-lob-stream#lob-reconstruction"
 
 # Sensible default max_depth per exchange, matching what each exchange's
@@ -153,10 +155,13 @@ class BookReconstructor:
         cut = self.cut_each_update and self.max_depth is not None
         msg, side = getattr(self, "_open", None) or (object(), None)
         for r in rows:
-            # one message: same ids and receive time, bids then asks (Kraken's ids are times in
-            # ms, so two of its messages can share them; a bid after an ask starts a new one)
-            this = (r.get("first_update_id"), r.get("last_update_id"), r.get("timestamp_ms"))
-            if cut and (this != msg or (side == "ask" and r["side"] == "bid")):
+            # one message: the same seq (one per message, from 0.16.0); in older files the same
+            # ids and receive time, bids then asks (Kraken's ids are times in ms, so two of its
+            # messages can share them; a bid after an ask starts a new one)
+            sq = row_seq(r)
+            this = ("seq", *sq) if sq is not None else \
+                (r.get("first_update_id"), r.get("last_update_id"), r.get("timestamp_ms"))
+            if cut and (this != msg or (sq is None and side == "ask" and r["side"] == "bid")):
                 self._prune()
             msg, side = this, r["side"]
             self.apply_diff(r["side"], float(r["price"]), float(r["quantity"]))
@@ -256,7 +261,9 @@ def reconstruct(
         # no snapshot comes before the one it checks)
         snapshot_rows = list(_start)
     else:
-        snapshot_files = sorted(snapshot_dir.glob("*.parquet"), key=_newest_last)
+        snapshot_files = _ordered(sorted(snapshot_dir.glob("*.parquet")), "snapshots")
+        # two recorders' snapshots can't be ordered by seq: then by receive time, as before
+        one_numbering = _one_numbering(map(file_numbering, snapshot_files))
         if not snapshot_files:
             raise FileNotFoundError(
                 f"No snapshot files found in {snapshot_dir}. "
@@ -287,8 +294,8 @@ def reconstruct(
                         continue
                     if by_id and r["last_update_id"] > until_id:
                         continue
-                    key = (r["last_update_id"], r["timestamp_ms"], i) if by_exchange_id \
-                        else (r["timestamp_ms"], i, r["last_update_id"])
+                    when = _order(r) if one_numbering else (0, r["timestamp_ms"])
+                    key = (r["last_update_id"], when, i) if by_exchange_id else (when, i, r["last_update_id"])
                     if best is None or key > best[0]:
                         best = (key, [r])
                     elif key == best[0]:
@@ -303,8 +310,12 @@ def reconstruct(
     # A compacted file holds many snapshots one after another: use only the last one.
     last = snapshot_rows[-1]
     snapshot_rows = [r for r in snapshot_rows
-                     if r["timestamp_ms"] == last["timestamp_ms"] and r["last_update_id"] == last["last_update_id"]]
-    snapshot_anchor_id, snapshot_ts = last["last_update_id"], last["timestamp_ms"]
+                     if _same_message(r, last) and r["last_update_id"] == last["last_update_id"]]
+    snapshot_anchor_id, snapshot_ts, anchor = last["last_update_id"], last["timestamp_ms"], last
+    if _start is not None:
+        # a checkpoint comes over another connection: its seq says when it was received, not where the
+        # live stream stood, so the replay start is found by the rules for rows without seq
+        anchor = {k: v for k, v in last.items() if k not in ("seq", "recorder")}
     if max_depth is ...:
         sides = [r["side"] for r in snapshot_rows]
         max_depth = captured_depth(exchange, max(sides.count("bid"), sides.count("ask")))
@@ -329,15 +340,17 @@ def reconstruct(
     # after that is after the time asked for, even if our clock was set back and stamps it
     # earlier. Binance is cut by id instead, so its order doesn't matter.
     past = False
-    for f in sorted(depth_dir.glob("*.parquet"), key=_name_order):
+    for f in _ordered(sorted(depth_dir.glob("*.parquet")), "depth"):
         if our_clock:
             pass                # Coinbase (and Kraken without its times): every file is read
         elif exchange == "kraken" or exchange in REST_SNAPSHOT:
             # The exchange's own ids decide (Kraken's are its times; Binance's never restart),
             # read from the file's stored statistics, so our clock is never trusted here.
             top = _max_id(f)
-            if top is not None and (top < snapshot_anchor_id if exchange == "kraken" else top <= snapshot_anchor_id):
-                continue
+            if top is not None and (top < snapshot_anchor_id if exchange == "kraken" else top <= snapshot_anchor_id) \
+                    and not _numbered_after(f, anchor):
+                continue        # (unless its seq says it holds rows received after the snapshot: on Kraken
+                                # a missing exchange time makes the id our clock's, which can go back)
         else:
             flushed = _flush_time_ms(f)
             if flushed is not None and flushed + 1000 + FILE_SLACK_MS <= earliest:
@@ -345,9 +358,11 @@ def reconstruct(
         if until_id is not None and exchange in REST_SNAPSHOT and (_min_id(f) or 0) > until_id:
             continue            # every update in it is newer than the id asked for
         if until_ms is not None and exchange not in CHAINED and _all_after(f, until_ms):
-            continue            # every row was received after the time asked for (its stored statistics)
+            past = True         # every row was received after the time asked for (its stored statistics):
+            continue            # the cut is passed, so a later file's rows, set back by the clock, are after it too
         if until_ms is not None and exchange in CHAINED and _all_after(f, max(until_ms, snapshot_ts) + FILE_SLACK_MS):
-            continue            # nor can the update that links to the snapshot be in it
+            past = True         # nor can the update that links to the snapshot be in it
+            continue
         # Read in batches of PIECE rows and turned into Python rows a batch at a time: a day
         # file from the published dataset holds millions of rows, too many to hold at once.
         by_id = not (our_clock or exchange == "kraken" or exchange in CHAINED)     # replayed in id order
@@ -377,7 +392,13 @@ def reconstruct(
                 # (no clock of ours involved). An update can share the snapshot's millisecond, so
                 # keep it (sizes are absolute, applying one twice is harmless). Rows are already
                 # in the order received.
-                t = t.filter(pc.greater_equal(t["last_update_id"], snapshot_anchor_id))
+                keep = pc.greater_equal(t["last_update_id"], snapshot_anchor_id)
+                sq = row_seq(anchor)
+                if sq is not None and "seq" in t.column_names and "recorder" in t.column_names:
+                    # numbered by the snapshot's recorder: arrived after it, whatever the times
+                    ours = pc.fill_null(pc.and_kleene(pc.is_valid(t["seq"]), pc.equal(t["recorder"], sq[0])), False)
+                    keep = pc.if_else(ours, pc.fill_null(pc.greater(t["seq"], sq[1]), False), keep)
+                t = t.filter(keep)
             elif by_id and exchange not in REST_SNAPSHOT:
                 # any other exchange with sequence ids: received after the snapshot, newer ids
                 t = t.filter(pc.and_(pc.greater_equal(t["timestamp_ms"], earliest),
@@ -392,7 +413,11 @@ def reconstruct(
                 received = []
                 for r in rows:
                     ts = r["timestamp_ms"]
-                    if not started and (ts >= snapshot_ts or (r.get("exchange_ts") or 0) > snapshot_ts):
+                    # by seq where the snapshot's recorder numbered both: a clock set back can't
+                    # move the start; else either clock putting it after the snapshot
+                    after = seq_after(r, anchor)
+                    if not started and (after if after is not None else
+                                        (ts >= snapshot_ts or (r.get("exchange_ts") or 0) > snapshot_ts)):
                         started, last_ts = True, snapshot_ts
                     clock_set_back = clock_set_back or ts < last_ts
                     last_ts = ts
@@ -413,7 +438,8 @@ def reconstruct(
                     ts, first = r["timestamp_ms"], r.get("first_update_id")
                     stepped = stepped or (last_ts - ts > 1000)
                     last_ts = max(last_ts, ts)
-                    this = (first, r["last_update_id"], ts)
+                    sq = row_seq(r)
+                    this = (first, r["last_update_id"], ("seq", *sq) if sq is not None else ts)
                     if this != msg:
                         msg = this
                         linked = first is not None and chain is not None and first - offset == chain
@@ -502,7 +528,39 @@ def _newest_last(path: Path) -> tuple:
             top = max(st.max for st in stats)
     except Exception:  # noqa: BLE001 - an unreadable file sorts by name; reading it later raises
         top = None
-    return (top is not None, top or 0, _name_order(path))
+    return (int(top is not None), top or 0, _name_order(path))
+
+
+def _numbered_after(path: Path, anchor) -> bool:
+    """Whether a file's stored seq says it holds rows received after the anchor, by its recorder."""
+    sq, r = row_seq(anchor), file_seq_range(path)
+    return sq is not None and r is not None and r[0] == sq[0] and r[2] > sq[1]
+
+
+def _ordered(files: list, table: str) -> list:
+    """Files in the order their rows arrived: depth files by lowest seq, snapshot files by highest,
+    after files without seq, when one recorder numbered them all; else, as before, depth files by
+    name and snapshot files by their latest receive time. Two recorders' numbers say nothing about
+    each other, so that case falls back, with a warning, rather than ordering them by name."""
+    numbering = {f: file_numbering(f) for f in files}
+    if not _one_numbering(numbering.values()):
+        recorders = sorted({n[0] for n in numbering.values() if isinstance(n, tuple)})
+        mixed = sum(n == UNKNOWN for n in numbering.values())
+        warnings.warn(f"{table} files numbered by {len(recorders)} recorders ({', '.join(recorders)})"
+                      + (f", {mixed} of them by more than one or unknown" if mixed else "")
+                      + ": their seq can't be compared, so they are ordered by time and name as before", stacklevel=3)
+        ranges = dict.fromkeys(files)
+    else:
+        ranges = {f: (n if isinstance(n, tuple) else None) for f, n in numbering.items()}
+    if table == "depth":
+        def key(f):
+            r = ranges[f]
+            return (1, r[1], _name_order(f)) if r is not None else (0, 0, _name_order(f))
+    else:
+        def key(f):
+            r = ranges[f]
+            return (2, r[2], _name_order(f)) if r is not None else _newest_last(f)
+    return sorted(files, key=key)
 
 
 def _flush_time_ms(path: Path) -> Optional[int]:
@@ -517,7 +575,25 @@ def _flush_time_ms(path: Path) -> Optional[int]:
 # Depth files are read, and turned into Python rows, this many rows at a time.
 PIECE = 50_000
 # What the replay reads of a depth file; the other columns would only take memory.
-DEPTH_COLUMNS = ("timestamp_ms", "exchange_ts", "side", "price", "quantity", "first_update_id", "last_update_id")
+DEPTH_COLUMNS = ("timestamp_ms", "exchange_ts", "side", "price", "quantity", "first_update_id", "last_update_id",
+                 "seq", "recorder")
+
+
+def _order(r) -> tuple:
+    """Sort key for when a row arrived: rows numbered by seq (0.16.0 on) after rows without, by
+    recorder and seq; older rows by receive time. A folder gains seq when its recorder is upgraded
+    and never loses it, so the unnumbered rows are the earlier ones."""
+    sq = row_seq(r)
+    return (1, sq[0] or "", sq[1]) if sq is not None else (0, r["timestamp_ms"])
+
+
+def _same_message(r, anchor) -> bool:
+    """Whether a row is of the same snapshot message as the anchor: the same seq, or, without one,
+    the same receive time."""
+    a, b = row_seq(r), row_seq(anchor)
+    if a is not None or b is not None:
+        return a == b
+    return r["timestamp_ms"] == anchor["timestamp_ms"]
 
 
 def _depth_batches(path: Path, in_id_order: bool):

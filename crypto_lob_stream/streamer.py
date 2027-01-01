@@ -2,6 +2,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import functools
 import signal
+import socket
 import json
 import logging
 import logging.handlers
@@ -19,6 +20,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .exchanges import Exchange, get_exchange
+from .sequence import Sequence
 from .schemas import (
     BOOK_TICKER_SCHEMA,
     CHECKSUM_SCHEMA,
@@ -196,6 +198,8 @@ class LOBStreamer:
         checkpoint_interval: int = 0,
         maintenance_interval: int = 0,
         max_buffer_rows: Optional[int] = None,
+        state_dir: Optional[str] = None,
+        recorder: Optional[str] = None,
     ):
         if maintenance_interval and maintenance_interval < 60:
             raise ValueError("maintenance_interval must be 0 (off) or at least 60 seconds.")
@@ -267,6 +271,16 @@ class LOBStreamer:
         # Buffers are keyed by "{exchange}:{asset}" so the same symbol on
         # two different exchanges (e.g. BTCUSDT on both Binance and Bybit)
         # never collides.
+        # The order book messages, snapshots and checkpoints arrived in: seq, one number per
+        # message that only ever rises, across restarts too (crypto_lob_stream.sequence), and
+        # recorder, whose numbers they are. The receive time stays apart, in timestamp_ms.
+        # the state folder must outlive restarts: by default a "state" folder in the log folder
+        # its writer lock is taken when streaming starts (_stream), so a recorder made but not run
+        # holds nothing
+        self._seq = Sequence(state_dir if state_dir is not None else Path(log_dir) / "state")
+        # its name and its state folder's id: two recorders with one name (the hostname by default)
+        # but their own state folders never share an identity, so their numbers are never compared
+        self.recorder = f"{recorder or socket.gethostname()}:{self._seq.id}"
         self._trade_buffer: dict = defaultdict(list)
         self._depth_buffer: dict = defaultdict(list)
         self._checkpoint_buffer: dict = defaultdict(list)
@@ -372,7 +386,7 @@ class LOBStreamer:
         handed_on = False
         try:
             need = self._need_from.get(key)
-            records = await self._get_snapshot(exch, asset)
+            records = self._stamp(await self._get_snapshot(exch, asset))
             last_uid = records[0].get("last_update_id", 0) if records else None
             problem = None
             if not records:
@@ -436,7 +450,7 @@ class LOBStreamer:
         records = exch.parse_snapshot(asset, raw)
         if not records:
             return
-        for r in records:
+        for r in self._stamp(records):
             r["exchange"] = exch.name
         ts_str = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M%S")
         # Written in a worker thread so a big book (Coinbase's run to megabytes) or a slow
@@ -480,7 +494,8 @@ class LOBStreamer:
                     continue
                 asset = exch.socket_snapshot_asset(raw)
                 if asset in feed.assets and asset not in books:
-                    books[asset] = [r | {"exchange": exch.name} for r in exch.parse_snapshot(asset, raw)]
+                    # numbered as it arrives: live messages can come between two books
+                    books[asset] = self._stamp([r | {"exchange": exch.name} for r in exch.parse_snapshot(asset, raw)])
                     if len(books) == len(set(feed.assets)):
                         return
 
@@ -490,8 +505,9 @@ class LOBStreamer:
         exch, books = feed.exchange, {}
         try:
             if exch.snapshot_url(feed.assets[0]):
-                books.update(zip(feed.assets, await asyncio.gather(
-                    *[self._get_snapshot(exch, a) for a in feed.assets]), strict=False))
+                async def one(a):                     # numbered as each book arrives
+                    return self._stamp(await self._get_snapshot(exch, a))
+                books.update(zip(feed.assets, await asyncio.gather(*[one(a) for a in feed.assets]), strict=False))
             else:
                 await asyncio.wait_for(self._socket_books(feed, books), timeout)
         except Exception as e:
@@ -655,7 +671,14 @@ class LOBStreamer:
 
     # ── Normalised record dispatch ──────────────────────────────────────────────
 
-    def _ingest(self, exchange_name: str, exch: Exchange, record: dict):
+    def _stamp(self, records: list) -> list:
+        """One message's rows: one seq, and the recorder's name."""
+        n = self._seq.next()
+        for r in records:
+            r["seq"], r["recorder"] = n, self.recorder
+        return records
+
+    def _ingest(self, exchange_name: str, exch: Exchange, record: dict, seq: Optional[int] = None):
         rtype = record.get("type")
         asset = record["asset"]
         key = self._key(exchange_name, asset)
@@ -687,6 +710,8 @@ class LOBStreamer:
                 "quantity":        record["quantity"],
                 "first_update_id": record["first_update_id"],
                 "last_update_id":  record["last_update_id"],
+                "seq":             seq if seq is not None else self._seq.next(),
+                "recorder":        self.recorder,
             }
             if self.detect_gaps and exch.has_sequence_ids:
                 self._check_gap(exch, asset, record["first_update_id"], record["last_update_id"])
@@ -1162,8 +1187,9 @@ class LOBStreamer:
                                 self._snapshot_taken.add(key)
                             continue
 
+                        seq = self._seq.next()                  # one message: one number
                         for record in self._parse(exch, exch.parse_message, raw):
-                            self._ingest(exch.name, exch, record)
+                            self._ingest(exch.name, exch, record, seq)
 
             except asyncio.CancelledError:
                 reason = "stopped"
@@ -1243,8 +1269,9 @@ class LOBStreamer:
                             continue
                         if raw.get("event") in ("subscribe", "error"):
                             continue
+                        seq = self._seq.next()
                         for record in self._parse(exch, exch.parse_aux_message, raw):
-                            self._ingest(exch.name, exch, record)
+                            self._ingest(exch.name, exch, record, seq)
 
             except asyncio.CancelledError:
                 reason = "stopped"
@@ -1333,6 +1360,8 @@ class LOBStreamer:
             await self._flush_async()
 
     async def _stream(self):
+        # one recorder per state folder: refused here, before any connection, if another holds it
+        self._seq.hold()
         if self.output == "gcs":
             retry_gcs_fallbacks(self.fallback_dir, self.bucket)
 
@@ -1376,6 +1405,7 @@ class LOBStreamer:
                     except Exception:
                         break
             self._flush(force=True)
+            self._seq.close()                         # another recorder may use the state folder now
             try:
                 asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM)
             except (NotImplementedError, RuntimeError, ValueError):

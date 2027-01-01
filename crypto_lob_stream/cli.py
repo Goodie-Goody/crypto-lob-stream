@@ -513,6 +513,17 @@ def _add_stream_args(p: argparse.ArgumentParser, suppress_defaults: bool = False
         default="./logs",
         help="Directory for rotating log files (default: ./logs)",
     )
+    p.add_argument(
+        "--state-dir",
+        default=None,
+        help="Folder that keeps the book-message numbering (seq) across restarts "
+             "(default: LOG_DIR/state). Keep it: without it, numbering starts again from the clock",
+    )
+    p.add_argument(
+        "--recorder",
+        default=None,
+        help="This recorder's name, written on every book row (default: the hostname)",
+    )
     if suppress_defaults:
         for action in p._actions:
             if action.dest != "help":
@@ -604,6 +615,8 @@ def _run_stream(args):
             fallback_dir=args.fallback_dir,
             flush_interval=args.flush_interval,
             log_dir=args.log_dir,
+            state_dir=getattr(args, "state_dir", None),
+            recorder=getattr(args, "recorder", None),
             detect_gaps=not getattr(args, "no_gap_detection", False),
             resync_on_gap=not getattr(args, "no_gap_resync", False),
             verify_checksums=getattr(args, "verify_checksums", False),

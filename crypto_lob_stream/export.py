@@ -52,19 +52,25 @@ Needs polars: pip install "crypto-lob-stream[export]".
 
 from __future__ import annotations
 
+import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from .reconstruct import captured_depth
+from .sequence import file_seq_range
 from .venues import (FEATURE_VENUES, NO_IDS, PERPS, SPOT_PAPER, canonical_series,
                      contract_size, expand_series, native_symbol, raw_id, split_series)
 
+logger = logging.getLogger(__name__)
 VENUES = {v: raw_id(v) for v in FEATURE_VENUES}
 FLUSH_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})(\d{2})(?:_dup\d+)?\.parquet$")
 DAY_NAME = re.compile(r"^(\d{4}-\d{2}-\d{2})\.parquet$")
 LOOKAHEAD = timedelta(minutes=20)
+# how far a clock step may move a numbered row's receive time from where its file is found: the
+# rows are put in order exactly within it, and counted and logged beyond it (see _Timeline)
+SEQ_MARGIN = timedelta(hours=1)
 HOLD_MS = 15_000   # a Binance Futures REST snapshot arrives at most this long after the updates around it  # a flush file named T holds rows received up to T (+ under 1 s)
 
 DEPTH_COLS = ["timestamp_ms", "exchange_ts", "side", "price", "quantity", "first_update_id", "last_update_id"]
@@ -143,6 +149,164 @@ def _read_hour(paths: list[Path], h0: datetime, cols: list[str], hours: float = 
     return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
 
 
+class _Timeline:
+    """Which book rows each slice of time holds, for the rows a recorder numbered (seq, 0.16.0 on).
+
+    Once a day, the seq and receive time of the day's numbered messages, and of an hour either side,
+    are read (three columns, one row per message). In seq order their receive time is made never to
+    go back, carrying on from the day before, so a slice of time is a range of seq: a clock set back
+    can't put a message in an earlier slice than the one before it, or out of order. Slices must be
+    asked for in time order, as export does.
+
+    Only one recorder's numbers are compared (the one with most messages): rows of any other, and
+    rows from before seq, are sliced by receive time as before. A numbered message whose file lies
+    more than SEQ_MARGIN from the day can't be found: such messages are counted in the series'
+    stats (clock_beyond_margin) and logged, never silently assumed absent."""
+
+    def __init__(self, idx: dict, stats: dict):
+        self.idx, self.stats = idx, stats
+        self.recorder, self.last_seq, self.carry = None, None, None
+        self.day, self.msgs, self.files = None, None, {"depth": [], "snapshots": []}
+        self._read = set()                   # every file a day's read has looked at, or counted as missed
+        self._ranges = {}                    # file_seq_range of each file, read once (statistics only)
+        stats.setdefault("clock_beyond_margin", 0)
+
+    def _day_files(self, d: date) -> dict:
+        start = datetime(d.year, d.month, d.day, tzinfo=timezone.utc) - SEQ_MARGIN
+        hours = 24 + 2 * SEQ_MARGIN.total_seconds() / 3600
+        return {t: list(dict.fromkeys(_files_for(self.idx[t], start, hours))) for t in ("depth", "snapshots")}
+
+    def load(self, d: date):
+        if self.day == d:
+            return
+        pl = _pl()
+        self.day, self.files, parts = d, self._day_files(d), []
+        for f in self.files["depth"] + self.files["snapshots"]:
+            names = pl.read_parquet_schema(f)
+            if "seq" in names and "recorder" in names:
+                # by recorder and seq: two recorders can use the same number
+                parts.append(pl.scan_parquet(f).select("seq", "recorder", "timestamp_ms")
+                             .filter(pl.col("seq").is_not_null()).group_by("recorder", "seq")
+                             .agg(pl.col("timestamp_ms").min()).collect())
+        m = pl.concat(parts).unique(["recorder", "seq"], keep="first") if parts else None
+        if m is None or not m.height:
+            self.msgs = None
+            return
+        if self.recorder is None:
+            counts = m.group_by("recorder").len().sort("len", descending=True)
+            self.recorder = counts["recorder"][0]
+            if counts.height > 1:
+                logger.warning(f"{self.stats.get('series')}: book rows numbered by {counts.height} recorders; "
+                               f"only {self.recorder}'s are ordered by seq, the others by receive time")
+        m = m.filter(pl.col("recorder") == self.recorder)
+        if self.last_seq is not None:
+            m = m.filter(pl.col("seq") > self.last_seq)
+        m = m.sort("seq").with_columns(pl.col("timestamp_ms").cum_max().alias("mono"))
+        if self.carry is not None:
+            m = m.with_columns(pl.max_horizontal("mono", pl.lit(self.carry)).alias("mono"))
+        end = int((datetime(d.year, d.month, d.day, tzinfo=timezone.utc) + timedelta(days=1)).timestamp() * 1000)
+        margin = int(SEQ_MARGIN.total_seconds() * 1000)
+        beyond = m.filter((pl.col("mono") >= end) & (pl.col("timestamp_ms") < end - margin)).height
+        if beyond:
+            self.stats["clock_beyond_margin"] += beyond
+            logger.warning(f"{self.stats.get('series')} {d}: {beyond} messages received after the clock went back "
+                           f"more than {SEQ_MARGIN}: not exported")
+        self.msgs = m.filter(pl.col("mono") < end)
+        self._outside(d, m["seq"].min())
+        self._read |= set(self.files["depth"] + self.files["snapshots"])
+
+    def _range(self, f):
+        if f not in self._ranges:
+            self._ranges[f] = file_seq_range(f)
+        return self._ranges[f]
+
+    def _outside(self, d: date, first_seq: int):
+        """Files named before the day's read (which starts SEQ_MARGIN before the day), however long
+        before, read or counted by no earlier day, that hold numbers after the day's first: their
+        messages arrived during the day, after the clock went back further than SEQ_MARGIN, so their
+        names put them before it, and weren't read. Counted (each file once) and logged. Older files
+        hold lower numbers, as numbers only rise, so they are passed over by their statistics alone;
+        files named after the day's read are the next days', which rightly hold higher numbers."""
+        pl = _pl()
+        start = datetime(d.year, d.month, d.day, tzinfo=timezone.utc) - SEQ_MARGIN
+        earlier = {p for t in ("depth", "snapshots") for when, p in self.idx[t][0] if when < start}
+        missed = 0
+        for f in earlier - self._read - set(self.files["depth"] + self.files["snapshots"]):
+            r = self._range(f)
+            if r is not None and r[0] == self.recorder and r[2] > first_seq:
+                missed += pl.scan_parquet(f).filter(pl.col("seq") > first_seq).select(
+                    pl.col("seq").n_unique()).collect().item()
+                self._read.add(f)
+        if missed:
+            self.stats["clock_beyond_margin"] += missed
+            logger.warning(f"{self.stats.get('series')} {d}: {missed} messages received after the clock went back "
+                           f"more than {SEQ_MARGIN}: not exported")
+
+    def take(self, lo: datetime, hi: datetime):
+        """(lowest, highest) seq of the messages of [lo, hi), or None; each is given once. Messages
+        from before the first slice asked for (the day before's hour) are left out."""
+        self.load(lo.date())
+        if self.msgs is None or not self.msgs.height:
+            return None
+        pl = _pl()
+        lo_ms, hi_ms = int(lo.timestamp() * 1000), int(hi.timestamp() * 1000)
+        sel = self.msgs.filter(pl.col("mono") < hi_ms)       # a prefix: mono never goes back
+        self.msgs = self.msgs.filter(pl.col("mono") >= hi_ms)
+        if self.last_seq is None:                            # the export's start: nothing before it
+            sel = sel.filter(pl.col("mono") >= lo_ms)
+        if not sel.height:
+            return None
+        self.last_seq, self.carry = sel["seq"].max(), sel["mono"].max()
+        return sel["seq"].min(), sel["seq"].max()
+
+    def files_for(self, table: str, rng) -> list[Path]:
+        """The day's files of a table that can hold numbers in the range, by their stored statistics."""
+        out = []
+        for f in self.files[table]:
+            r = self._range(f)
+            if r is None or (r[0] == self.recorder and r[1] <= rng[1] and r[2] >= rng[0]):
+                out.append(f)
+        return out
+
+
+def _read_slice(paths: list[Path], lo: datetime, hi: datetime, cols: list[str], tl: "_Timeline", rng):
+    """Book rows of [lo, hi): numbered rows (tl's recorder) by seq range, others by receive time,
+    each with _n (1 numbered, 0 not) and _s (its seq, or receive time) to order them by, and _o
+    (another recorder numbered it): see _by_receive_time_if_mixed."""
+    pl = _pl()
+    lo_ms, hi_ms = int(lo.timestamp() * 1000), int(hi.timestamp() * 1000)
+    parts = []
+    for p in paths:
+        names = pl.read_parquet_schema(p)
+        has = "seq" in names and "recorder" in names and tl.recorder is not None
+        cols_p = [c for c in cols if c in names] + (["seq", "recorder"] if has else [])
+        numbered = (pl.col("seq").is_not_null() & (pl.col("recorder") == tl.recorder)) if has else pl.lit(False)
+        other = (pl.col("seq").is_not_null() & (pl.col("recorder") != tl.recorder)) if has else pl.lit(False)
+        by_time = ~numbered & (pl.col("timestamp_ms") >= lo_ms) & (pl.col("timestamp_ms") < hi_ms)
+        by_seq = numbered & pl.col("seq").is_between(rng[0], rng[1]) if (has and rng) else pl.lit(False)
+        df = (pl.scan_parquet(p).select(cols_p).filter(by_time | by_seq)
+              .with_columns(numbered.cast(pl.Int8).alias("_n"), other.alias("_o"),
+                            (pl.when(numbered).then(pl.col("seq")).otherwise(pl.col("timestamp_ms")) if has
+                             else pl.col("timestamp_ms")).cast(pl.Int64).alias("_s"))
+              .drop([c for c in ("seq", "recorder") if has]).collect())
+        if df.height:
+            parts.append(df)
+    return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
+
+
+def _by_receive_time_if_mixed(tl: "_Timeline", *frames):
+    """A slice's depth and snapshot rows, ordered as one: rows from before seq before numbered
+    ones, numbered ones by seq; but when any of them was numbered by another recorder, whose numbers
+    say nothing about tl's, every row by receive time, as before seq (counted in stats as
+    slices_by_receive_time)."""
+    pl = _pl()
+    if any(f.height and f["_o"].any() for f in frames):
+        tl.stats["slices_by_receive_time"] = tl.stats.get("slices_by_receive_time", 0) + 1
+        frames = [f.with_columns(pl.lit(0, pl.Int8).alias("_n"), pl.col("timestamp_ms").cast(pl.Int64).alias("_s"))
+                  if f.height else f for f in frames]
+    return [f.drop("_o") if "_o" in f.columns else f for f in frames]
+
+
 class DepthTrimmer:
     """Follows a Kraken book, which the exchange cuts to the subscribed depth without
     saying which levels it dropped, and adds the missing "quantity 0" rows. The
@@ -157,7 +321,13 @@ class DepthTrimmer:
     def apply(self, df):
         pl = _pl()
         keep, extra, n = [], [], df.height
-        ts, snap = df["timestamp_ms"].to_list(), (df["_k"] == 0).to_list()
+        # which message a row is of: its seq where the recorder numbered it (0.16.0 on), else its
+        # receive time with the exchange's id, bids then asks
+        numbered = df["_n"].to_list() if "_n" in df.columns else [0] * n
+        ts = [(1, v) if nb else (0, t) for nb, v, t in
+              zip(numbered, (df["_s"] if "_s" in df.columns else df["timestamp_ms"]).to_list(), df["timestamp_ms"].to_list(),
+                  strict=True)]
+        snap = (df["_k"] == 0).to_list()
         msg, side = df["_msg"].to_list(), df["side"].to_list()
         price, qty = df["price"].to_list(), df["quantity"].to_list()
         for i in range(n):
@@ -173,8 +343,8 @@ class DepthTrimmer:
             else:
                 levels[price[i]] = qty[i]
             # a message lists its bids, then its asks
-            last = i + 1 == n or ts[i + 1] != ts[i] or msg[i + 1] != msg[i] or snap[i + 1] != snap[i] \
-                or (side[i] == "ask" and side[i + 1] == "bid")
+            last = i + 1 == n or ts[i + 1] != ts[i] or snap[i + 1] != snap[i] or (not numbered[i] and (
+                msg[i + 1] != msg[i] or (side[i] == "ask" and side[i + 1] == "bid")))
             if last and snap[i]:
                 self.depth = captured_depth("kraken", max(map(len, self.book.values())))
             elif last:
@@ -192,6 +362,14 @@ class DepthTrimmer:
             out = pl.concat([out, gone.select(out.columns)], how="vertical_relaxed").sort(
                 ["_row", "_x"], maintain_order=True)
         return out.drop("_row", "_x")
+
+
+def _order_cols(df):
+    """_n and _s, the arrival order: as _read_slice gave them, else the receive time."""
+    pl = _pl()
+    if "_n" in df.columns and "_s" in df.columns:
+        return [pl.col("_n").cast(pl.Int8), pl.col("_s").cast(pl.Int64)]
+    return [pl.lit(0, pl.Int8).alias("_n"), pl.col("timestamp_ms").cast(pl.Int64).alias("_s")]
 
 
 def book_rows(venue: str, depth, snaps, qty_scale: float = 1.0, trim: DepthTrimmer | None = None):
@@ -214,14 +392,14 @@ def book_rows(venue: str, depth, snaps, qty_scale: float = 1.0, trim: DepthTrimm
             ids = [first.alias("first_update_id"), final.alias("final_update_id"),
                    pl.lit(None, pl.Int64).alias("prev_final_update_id")]
         frames.append(depth.with_row_index("_i").select(
-            pl.col("timestamp_ms"), pl.lit(1).alias("_k"), pl.col("_i"),
+            pl.col("timestamp_ms"), *_order_cols(depth), pl.lit(1).alias("_k"), pl.col("_i"),
             pl.when(ex > 0).then(ex).otherwise(pl.col("timestamp_ms")).alias("event_time"),
             pl.lit("update").alias("event_type"), pl.col("side"),
             pl.col("price").cast(pl.Float64), pl.col("quantity").cast(pl.Float64), *ids,
             final.alias("_msg")))
     if snaps.height:
         frames.append(snaps.with_row_index("_i").select(
-            pl.col("timestamp_ms"), pl.lit(0).alias("_k"), pl.col("_i"),
+            pl.col("timestamp_ms"), *_order_cols(snaps), pl.lit(0).alias("_k"), pl.col("_i"),
             pl.col("timestamp_ms").alias("event_time"),
             pl.lit("snapshot").alias("event_type"), pl.col("side"),
             pl.col("price").cast(pl.Float64), pl.col("quantity").cast(pl.Float64),
@@ -232,7 +410,9 @@ def book_rows(venue: str, depth, snaps, qty_scale: float = 1.0, trim: DepthTrimm
             pl.col("last_update_id").cast(pl.Int64).alias("_msg")))
     if not frames:
         return pl.DataFrame()
-    order = ["_msg", "_k", "_i"] if venue == "binance_futures" else ["timestamp_ms", "_k", "_i"]
+    # in arrival order: rows the recorder numbered by seq, after older rows by receive time (a
+    # clock set back can't reorder the numbered ones); Binance futures by its ids
+    order = ["_msg", "_k", "_i"] if venue == "binance_futures" else ["_n", "_s", "_k", "_i"]
     df = pl.concat(frames, how="vertical_relaxed").sort(order, maintain_order=True)
     if qty_scale != 1.0:
         df = df.with_columns(pl.col("quantity") * qty_scale)
@@ -240,7 +420,7 @@ def book_rows(venue: str, depth, snaps, qty_scale: float = 1.0, trim: DepthTrimm
         df = trim.apply(df)
     # keep event time non-decreasing in apply order (a snapshot's receive time can
     # be a few ms after the exchange time of the update received next)
-    return df.with_columns(pl.col("event_time").cum_max()).drop("timestamp_ms", "_k", "_i", "_msg")
+    return df.with_columns(pl.col("event_time").cum_max()).drop("timestamp_ms", "_n", "_s", "_k", "_i", "_msg")
 
 
 def trade_rows(trades):
@@ -356,10 +536,25 @@ def export_series(src: str | Path, dest: str | Path, series: str, start: date, e
     if not paper:
         stats.update(not_trades_dropped=0, repeated_trades_dropped=0)
 
+    # Numbered rows (seq) are sliced and ordered by seq, except on Binance futures, ordered and
+    # held by its ids; older rows by receive time
+    tl = _Timeline(idx, stats) if venue != "binance_futures" else None
+
     def book_span(h0, start=None, hours=1.0):
         # always look through the whole hour's files: one file can cover an hour or a day
-        return book_rows(venue, _read_hour(_files_for_hour(idx["depth"], h0), start or h0, DEPTH_COLS, hours),
-                         _read_hour(_files_for_hour(idx["snapshots"], h0), start or h0, SNAP_COLS, hours), scale, trim)
+        lo = start or h0
+        depth_files, snap_files = _files_for_hour(idx["depth"], h0), _files_for_hour(idx["snapshots"], h0)
+        if tl is None:
+            return book_rows(venue, _read_hour(depth_files, lo, DEPTH_COLS, hours),
+                             _read_hour(snap_files, lo, SNAP_COLS, hours), scale, trim)
+        hi = lo + timedelta(hours=hours)
+        rng = tl.take(lo, hi)
+        if rng:                              # wherever their files are named
+            depth_files = list(dict.fromkeys(depth_files + tl.files_for("depth", rng)))
+            snap_files = list(dict.fromkeys(snap_files + tl.files_for("snapshots", rng)))
+        depth, snaps = _by_receive_time_if_mixed(tl, _read_slice(depth_files, lo, hi, DEPTH_COLS, tl, rng),
+                                                 _read_slice(snap_files, lo, hi, SNAP_COLS, tl, rng))
+        return book_rows(venue, depth, snaps, scale, trim)
 
     def write_book(h0, path) -> int:
         """One hour of book rows. The study's venues in one go; the others a quarter

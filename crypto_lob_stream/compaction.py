@@ -33,6 +33,8 @@ from typing import Dict, List, Literal, NamedTuple, Optional, Set
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .sequence import UNKNOWN, UNNUMBERED, file_numbering, one_numbering
+
 logger = logging.getLogger(__name__)
 
 Granularity = Literal["day", "week", "month", "year"]
@@ -124,7 +126,14 @@ def compact(
     summary: Dict[str, int] = {}
     for key, bucket_files in sorted(buckets.items()):
         out_path = dest / f"{key}.parquet"
-        inputs = sorted((_source(f) for f in bucket_files), key=lambda s: s.order)
+        inputs = [_source(f) for f in bucket_files]
+        if one_numbering(s.numbered for s in inputs):
+            inputs.sort(key=lambda s: s.order)
+        else:
+            # two recorders' numbers (or a file numbered by both) say nothing about each other:
+            # every file by receive time, as before seq
+            logger.warning(f"compact: {key}: files numbered by more than one recorder; ordered by receive time")
+            inputs.sort(key=lambda s: s.by_time)
         once, seen = [], set()
         for s in inputs:                  # the same rows twice (a copied file): take them once
             if not s.ids <= seen:
@@ -197,8 +206,11 @@ _SOURCES_KEY = b"crypto_lob_stream.sources"
 class _Source(NamedTuple):
     path: Path
     ids: Set[str]        # the flush files it holds, by content: itself, or a compacted file's list
-    order: tuple         # (first timestamp_ms, time in its name, _dupN, name)
+    order: tuple         # (1, recorder, lowest seq, ...) or (0, first timestamp_ms, time in its name, _dupN, name)
     stat: tuple
+    first_ms: Optional[int] = None       # its earliest receive time
+    numbered: object = UNNUMBERED        # (recorder, lowest seq, highest seq), UNNUMBERED or UNKNOWN
+    by_time: tuple = ()                  # (first timestamp_ms, time in its name, _dupN, name)
 
 
 def _source(path: Path) -> _Source:
@@ -208,8 +220,16 @@ def _source(path: Path) -> _Source:
     first = _first_ms(pq.ParquetFile(str(path)), None)
     named = _name_ms(path)
     dup = _DUP_RE.search(path.stem)
-    order = (first if first is not None else named, named, int(dup.group(1)) if dup else 0, str(path))
-    return _Source(path, ids, order, (st.st_size, st.st_mtime_ns))
+    numbered = file_numbering(path)
+    by_time = (first if first is not None else (named or 0), named or 0, int(dup.group(1)) if dup else 0, str(path))
+    if isinstance(numbered, tuple):
+        # numbered by seq (0.16.0 on): after unnumbered files, by lowest seq (compact() uses this
+        # only when one recorder numbered them all), so a clock set back, which gives a later file
+        # earlier times and an earlier name, can't put it first
+        order = (1, numbered[0], numbered[1], named or 0, int(dup.group(1)) if dup else 0, str(path))
+    else:
+        order = (0,) + by_time
+    return _Source(path, ids, order, (st.st_size, st.st_mtime_ns), first, numbered, by_time)
 
 
 def _digest(path: Path) -> str:
@@ -259,14 +279,47 @@ def _first_ms(pf: "pq.ParquetFile", group: Optional[int]) -> Optional[int]:
     return min(lows) if lows else None
 
 
+def _group_seq(pf: "pq.ParquetFile", g: int):
+    """(recorder, lowest seq) of one row group, from its statistics, when all of it is numbered by one
+    recorder; UNNUMBERED when none of it is; else UNKNOWN (two recorders, or rows from before and
+    after seq, or statistics that don't say)."""
+    names = pf.schema_arrow.names
+    if "seq" not in names or "recorder" not in names:
+        return UNNUMBERED
+    rg = pf.metadata.row_group(g)
+    ss, rs = rg.column(names.index("seq")).statistics, rg.column(names.index("recorder")).statistics
+    if ss is not None and ss.null_count == rg.num_rows:
+        return UNNUMBERED
+    if ss is None or rs is None or not ss.has_min_max or not rs.has_min_max or ss.null_count or rs.null_count \
+            or rs.min != rs.max:
+        return UNKNOWN
+    rec = rs.min.decode() if isinstance(rs.min, bytes) else rs.min
+    return (rec, ss.min)
+
+
+def _before(src: "_Source", start: Optional[int], group_seq) -> bool:
+    """Whether a new file goes before a row group: by seq where one recorder numbered both, a clock
+    set back can't move it; unnumbered rows before numbered ones; else (two recorders, or either
+    numbered by more than one) by receive time, as before; unknown, not before."""
+    a, b = src.numbered, group_seq
+    if isinstance(a, tuple) and isinstance(b, tuple) and a[0] == b[0]:
+        return a[1] < b[1]
+    if a == UNNUMBERED and isinstance(b, tuple):
+        return True                  # an unnumbered file is from before the recorder numbered rows
+    if isinstance(a, tuple) and b == UNNUMBERED:
+        return False                 # and numbered rows come after unnumbered ones
+    when = src.by_time[0]            # its first receive time, or the time in its name
+    return start is not None and when is not None and when < start
+
+
 def _interleave(out_path: Path, new: List[_Source]) -> list:
     """The output's row groups in their order, with each new file put in before the first
     row group that starts after it."""
     pf = pq.ParquetFile(str(out_path))
     plan, i = [], 0
     for g in range(pf.num_row_groups):
-        start = _first_ms(pf, g)
-        while i < len(new) and start is not None and new[i].order[0] < start:
+        start, group_seq = _first_ms(pf, g), _group_seq(pf, g)
+        while i < len(new) and _before(new[i], start, group_seq):
             plan.append((new[i].path, None))
             i += 1
         plan.append((out_path, g))
