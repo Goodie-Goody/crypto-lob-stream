@@ -8,8 +8,12 @@ gets ``seq``, one number per message, shared by those tables and never repeated 
 
 The numbers come in blocks. Before it uses any number of a block, the recorder writes the block's end
 to its state file and syncs it to disk, so after a restart, or a crash, it starts past every number it
-could have used: a restart leaves a gap, never a repeat. A lock keeps two recorders that share a state
-folder from taking the same block.
+could have used: a restart leaves a gap, never a repeat.
+
+Numbers say which message came first only if one process hands them out, so a state folder has one
+writer at a time: a recorder holds the folder's writer lock for as long as it runs, and a second one is
+refused. And the folder has an id of its own, made once, which is part of the recorder's identity: two
+recorders that share a name (the hostname, by default) but not a state folder are still told apart.
 
 If the state file is lost, numbering starts again from the clock, in microseconds: later than a lost
 file's numbers unless the clock has gone back a long way since, or the recorder used more than a
@@ -27,7 +31,13 @@ logger = logging.getLogger(__name__)
 
 BLOCK = 1_000_000_000          # numbers reserved at a time: a restart skips at most this many
 STATE = "sequence"             # the state file's name in its folder: the first number not yet reserved
-LOCK = "sequence.lock"
+LOCK = "sequence.lock"         # held while a block is reserved
+WRITER = "writer.lock"         # held by the one recorder using the folder, for as long as it runs
+FOLDER_ID = "id"               # the folder's own id: part of the recorder's identity
+
+# What file_numbering() says of a file that isn't numbered by one recorder alone
+UNNUMBERED = "unnumbered"      # no numbered rows: all from before seq (0.15 or older)
+UNKNOWN = "unknown"            # numbered by more than one recorder, or its statistics don't say
 
 
 @contextmanager
@@ -54,6 +64,18 @@ def _locked(folder: Path, wait_s: float = 60):
         f.close()                                  # unlocks it too
 
 
+def _sync(fd: int):
+    """To the disk itself: on macOS fsync() can leave data in the drive's cache, F_FULLFSYNC can't."""
+    try:
+        import fcntl
+        if hasattr(fcntl, "F_FULLFSYNC"):
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+    except (ImportError, OSError):
+        pass                                       # Windows, or a file system without it: fsync
+    os.fsync(fd)
+
+
 def _write_synced(path: Path, text: str):
     """Replace the file whole, on disk before this returns: written, synced, renamed over the old one,
     and the folder synced so the rename survives a power cut too."""
@@ -61,26 +83,76 @@ def _write_synced(path: Path, text: str):
     with open(tmp, "w", encoding="ascii") as f:
         f.write(text)
         f.flush()
-        os.fsync(f.fileno())
+        _sync(f.fileno())
     os.replace(tmp, path)
     if os.name != "nt":                            # Windows can't open a folder to sync it
         fd = os.open(path.parent, os.O_RDONLY)
         try:
-            os.fsync(fd)
+            _sync(fd)
         finally:
             os.close(fd)
 
 
-class Sequence:
-    """``next()`` gives the next number. ``folder`` holds the state; ``block`` is how many numbers are
-    reserved at a time."""
+def _hold(f) -> bool:
+    """Lock an open file without waiting, until it is closed or the process ends; False if held."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
 
-    def __init__(self, folder: str | os.PathLike, block: int = BLOCK):
+
+class Sequence:
+    """``next()`` gives the next number; ``id`` is the state folder's own id. ``folder`` holds the
+    state; ``block`` is how many numbers are reserved at a time. ``hold()`` (which a recorder calls
+    when it starts streaming, and ``writer=True`` at once) takes the folder's writer lock until
+    ``close()`` or the process ends, and refuses a folder another writer holds."""
+
+    def __init__(self, folder: str | os.PathLike, block: int = BLOCK, writer: bool = False):
         if block < 1:
             raise ValueError("block must be at least 1")
         self.folder, self.block = Path(folder), block
         self.folder.mkdir(parents=True, exist_ok=True)
         self._next = self._end = 0
+        self._writer = None
+        if writer:
+            self.hold()
+        self.id = self._folder_id()
+
+    def hold(self):
+        """Take the folder's writer lock, or refuse: another recorder is using the folder."""
+        if self._writer is not None:
+            return
+        f = open(self.folder / WRITER, "a+b")
+        if not _hold(f):
+            f.close()
+            raise RuntimeError(f"another recorder is using {self.folder}: give each recorder its own "
+                               f"state folder (--state-dir)")
+        self._writer = f
+
+    def _folder_id(self) -> str:
+        path = self.folder / FOLDER_ID
+        with _locked(self.folder):
+            try:
+                value = path.read_text(encoding="ascii").strip()
+            except FileNotFoundError:
+                import secrets
+                value = secrets.token_hex(4)
+                _write_synced(path, value + "\n")
+        if not value or not all(c in "0123456789abcdef" for c in value):
+            raise ValueError(f"{path} holds {value[:40]!r}, not a folder id")
+        return value
+
+    def close(self):
+        if self._writer is not None:
+            self._writer.close()                   # releases the writer lock
+            self._writer = None
 
     def _stored(self) -> int | None:
         try:
@@ -116,28 +188,48 @@ class Sequence:
 
 
 def file_seq_range(path) -> tuple[str, int, int] | None:
-    """(recorder, lowest seq, highest seq) of a Parquet file, from its stored statistics (no row is
-    read); None if it has no seq, not all of it is numbered, or more than one recorder wrote it.
-    A file is then placed by seq only when seq alone says where it goes."""
+    """(recorder, lowest seq, highest seq) of the numbered rows of a Parquet file, or None: see
+    file_numbering, which says why."""
+    n = file_numbering(path)
+    return n if isinstance(n, tuple) else None
+
+
+def file_numbering(path) -> tuple[str, int, int] | str:
+    """(recorder, lowest seq, highest seq) of the numbered rows of a Parquet file, from its stored
+    statistics (no row is read); UNNUMBERED if it has none; UNKNOWN if more than one recorder numbered
+    it (a day compacted across a change of recorder) or its statistics don't say. A file that also
+    holds rows from before seq (a compacted day on which the recorder was upgraded) is placed by its
+    numbered rows: they are its newest."""
     import pyarrow.parquet as pq
     try:
         meta = pq.ParquetFile(str(path)).metadata
         schema = meta.schema.to_arrow_schema()
         s, r = schema.get_field_index("seq"), schema.get_field_index("recorder")
         if s < 0 or r < 0 or meta.num_row_groups == 0:
-            return None
+            return UNNUMBERED
         lo = hi = rec = None
         for g in range(meta.num_row_groups):
-            ss, rs = meta.row_group(g).column(s).statistics, meta.row_group(g).column(r).statistics
-            if ss is None or rs is None or not ss.has_min_max or not rs.has_min_max or ss.null_count or rs.null_count \
+            rg = meta.row_group(g)
+            ss, rs = rg.column(s).statistics, rg.column(r).statistics
+            if ss is not None and ss.null_count == rg.num_rows:
+                continue                       # rows from before seq only: they don't place the file
+            if ss is None or rs is None or not ss.has_min_max or not rs.has_min_max \
                     or rs.min != rs.max or (rec is not None and rs.min != rec):
-                return None
+                return UNKNOWN                 # two recorders, or the statistics don't say
             rec = rs.min
             lo = ss.min if lo is None else min(lo, ss.min)
             hi = ss.max if hi is None else max(hi, ss.max)
+        if rec is None:
+            return UNNUMBERED
         return (rec.decode() if isinstance(rec, bytes) else rec, lo, hi)
-    except Exception:  # noqa: BLE001 - unreadable: placed as before, and reading it later raises
-        return None
+    except Exception:  # noqa: BLE001 - unreadable: placed by time, and reading it later raises
+        return UNKNOWN
+
+
+def one_numbering(numberings) -> bool:
+    """Whether files' seq can order them: none is UNKNOWN and at most one recorder numbered them."""
+    numberings = list(numberings)
+    return UNKNOWN not in numberings and len({n[0] for n in numberings if isinstance(n, tuple)}) <= 1
 
 
 def row_seq(r: dict) -> tuple[str | None, int] | None:

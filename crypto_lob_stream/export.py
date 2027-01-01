@@ -183,10 +183,11 @@ class _Timeline:
         for f in self.files["depth"] + self.files["snapshots"]:
             names = pl.read_parquet_schema(f)
             if "seq" in names and "recorder" in names:
+                # by recorder and seq: two recorders can use the same number
                 parts.append(pl.scan_parquet(f).select("seq", "recorder", "timestamp_ms")
-                             .filter(pl.col("seq").is_not_null()).group_by("seq")
-                             .agg(pl.col("recorder").first(), pl.col("timestamp_ms").min()).collect())
-        m = pl.concat(parts).unique("seq", keep="first") if parts else None
+                             .filter(pl.col("seq").is_not_null()).group_by("recorder", "seq")
+                             .agg(pl.col("timestamp_ms").min()).collect())
+        m = pl.concat(parts).unique(["recorder", "seq"], keep="first") if parts else None
         if m is None or not m.height:
             self.msgs = None
             return
@@ -214,16 +215,17 @@ class _Timeline:
         self._read |= set(self.files["depth"] + self.files["snapshots"])
 
     def _outside(self, d: date, first_seq: int):
-        """Files a day away, outside the day's read and every earlier one, that hold numbers after the
-        day's first: their messages arrived during the day, after the clock went back further than
-        SEQ_MARGIN, and weren't read. Counted and logged."""
+        """Files named in the day before the day's read (which starts SEQ_MARGIN before the day),
+        read by no earlier day, that hold numbers after the day's first: their messages arrived during
+        the day, after the clock went back further than SEQ_MARGIN, so their names put them before it,
+        and weren't read. Counted and logged. Files named after the day's read are the next days',
+        which rightly hold higher numbers. A clock set back by more than a day isn't looked for."""
         pl = _pl()
-        lo = datetime(d.year, d.month, d.day, tzinfo=timezone.utc) - timedelta(days=1)
-        near = set()
-        for t in ("depth", "snapshots"):
-            near |= set(_files_for(self.idx[t], lo, 72))
+        start = datetime(d.year, d.month, d.day, tzinfo=timezone.utc) - SEQ_MARGIN
+        earlier = {p for t in ("depth", "snapshots") for when, p in self.idx[t][0]
+                   if start - timedelta(days=1) <= when < start}
         missed = 0
-        for f in near - self._read - set(self.files["depth"] + self.files["snapshots"]):
+        for f in earlier - self._read - set(self.files["depth"] + self.files["snapshots"]):
             r = file_seq_range(f)
             if r is not None and r[0] == self.recorder and r[2] > first_seq:
                 missed += pl.scan_parquet(f).filter(pl.col("seq") > first_seq).select(
@@ -262,7 +264,8 @@ class _Timeline:
 
 def _read_slice(paths: list[Path], lo: datetime, hi: datetime, cols: list[str], tl: "_Timeline", rng):
     """Book rows of [lo, hi): numbered rows (tl's recorder) by seq range, others by receive time,
-    each with _n (1 numbered, 0 not) and _s (its seq, or receive time) to order them by."""
+    each with _n (1 numbered, 0 not) and _s (its seq, or receive time) to order them by, and _o
+    (another recorder numbered it): see _by_receive_time_if_mixed."""
     pl = _pl()
     lo_ms, hi_ms = int(lo.timestamp() * 1000), int(hi.timestamp() * 1000)
     parts = []
@@ -271,16 +274,30 @@ def _read_slice(paths: list[Path], lo: datetime, hi: datetime, cols: list[str], 
         has = "seq" in names and "recorder" in names and tl.recorder is not None
         cols_p = [c for c in cols if c in names] + (["seq", "recorder"] if has else [])
         numbered = (pl.col("seq").is_not_null() & (pl.col("recorder") == tl.recorder)) if has else pl.lit(False)
+        other = (pl.col("seq").is_not_null() & (pl.col("recorder") != tl.recorder)) if has else pl.lit(False)
         by_time = ~numbered & (pl.col("timestamp_ms") >= lo_ms) & (pl.col("timestamp_ms") < hi_ms)
         by_seq = numbered & pl.col("seq").is_between(rng[0], rng[1]) if (has and rng) else pl.lit(False)
         df = (pl.scan_parquet(p).select(cols_p).filter(by_time | by_seq)
-              .with_columns(numbered.cast(pl.Int8).alias("_n"),
+              .with_columns(numbered.cast(pl.Int8).alias("_n"), other.alias("_o"),
                             (pl.when(numbered).then(pl.col("seq")).otherwise(pl.col("timestamp_ms")) if has
                              else pl.col("timestamp_ms")).cast(pl.Int64).alias("_s"))
               .drop([c for c in ("seq", "recorder") if has]).collect())
         if df.height:
             parts.append(df)
     return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
+
+
+def _by_receive_time_if_mixed(tl: "_Timeline", *frames):
+    """A slice's depth and snapshot rows, ordered as one: rows from before seq before numbered
+    ones, numbered ones by seq; but when any of them was numbered by another recorder, whose numbers
+    say nothing about tl's, every row by receive time, as before seq (counted in stats as
+    slices_by_receive_time)."""
+    pl = _pl()
+    if any(f.height and f["_o"].any() for f in frames):
+        tl.stats["slices_by_receive_time"] = tl.stats.get("slices_by_receive_time", 0) + 1
+        frames = [f.with_columns(pl.lit(0, pl.Int8).alias("_n"), pl.col("timestamp_ms").cast(pl.Int64).alias("_s"))
+                  if f.height else f for f in frames]
+    return [f.drop("_o") if "_o" in f.columns else f for f in frames]
 
 
 class DepthTrimmer:
@@ -528,8 +545,9 @@ def export_series(src: str | Path, dest: str | Path, series: str, start: date, e
         if rng:                              # wherever their files are named
             depth_files = list(dict.fromkeys(depth_files + tl.files_for("depth", rng)))
             snap_files = list(dict.fromkeys(snap_files + tl.files_for("snapshots", rng)))
-        return book_rows(venue, _read_slice(depth_files, lo, hi, DEPTH_COLS, tl, rng),
-                         _read_slice(snap_files, lo, hi, SNAP_COLS, tl, rng), scale, trim)
+        depth, snaps = _by_receive_time_if_mixed(tl, _read_slice(depth_files, lo, hi, DEPTH_COLS, tl, rng),
+                                                 _read_slice(snap_files, lo, hi, SNAP_COLS, tl, rng))
+        return book_rows(venue, depth, snaps, scale, trim)
 
     def write_book(h0, path) -> int:
         """One hour of book rows. The study's venues in one go; the others a quarter

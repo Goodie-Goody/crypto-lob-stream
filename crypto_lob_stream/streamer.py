@@ -275,8 +275,12 @@ class LOBStreamer:
         # message that only ever rises, across restarts too (crypto_lob_stream.sequence), and
         # recorder, whose numbers they are. The receive time stays apart, in timestamp_ms.
         # the state folder must outlive restarts: by default a "state" folder in the log folder
+        # its writer lock is taken when streaming starts (_stream), so a recorder made but not run
+        # holds nothing
         self._seq = Sequence(state_dir if state_dir is not None else Path(log_dir) / "state")
-        self.recorder = recorder or socket.gethostname()
+        # its name and its state folder's id: two recorders with one name (the hostname by default)
+        # but their own state folders never share an identity, so their numbers are never compared
+        self.recorder = f"{recorder or socket.gethostname()}:{self._seq.id}"
         self._trade_buffer: dict = defaultdict(list)
         self._depth_buffer: dict = defaultdict(list)
         self._checkpoint_buffer: dict = defaultdict(list)
@@ -1356,6 +1360,8 @@ class LOBStreamer:
             await self._flush_async()
 
     async def _stream(self):
+        # one recorder per state folder: refused here, before any connection, if another holds it
+        self._seq.hold()
         if self.output == "gcs":
             retry_gcs_fallbacks(self.fallback_dir, self.bucket)
 
@@ -1399,6 +1405,7 @@ class LOBStreamer:
                     except Exception:
                         break
             self._flush(force=True)
+            self._seq.close()                         # another recorder may use the state folder now
             try:
                 asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM)
             except (NotImplementedError, RuntimeError, ValueError):

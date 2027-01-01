@@ -61,4 +61,24 @@ def test_a_damaged_state_file_stops_instead_of_guessing(tmp_path):
 
 def test_no_half_written_state_is_left(tmp_path):
     Sequence(tmp_path, block=10).next()
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["sequence", "sequence.lock"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["id", "sequence", "sequence.lock"]
+
+
+def test_a_second_writer_of_one_state_folder_is_refused_until_the_first_stops(tmp_path):
+    a = Sequence(tmp_path, writer=True)
+    with pytest.raises(RuntimeError, match="another recorder is using"):
+        Sequence(tmp_path, writer=True)
+    a.close()
+    Sequence(tmp_path, writer=True).close()
+
+
+def test_the_folder_id_is_kept_and_differs_between_folders(tmp_path):
+    one = Sequence(tmp_path / "a").id
+    assert Sequence(tmp_path / "a").id == one
+    assert Sequence(tmp_path / "b").id != one
+
+
+def test_a_damaged_folder_id_stops(tmp_path):
+    (tmp_path / "id").write_text("not hex!\n")
+    with pytest.raises(ValueError, match="not a folder id"):
+        Sequence(tmp_path)

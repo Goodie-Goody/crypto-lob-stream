@@ -43,7 +43,7 @@ Coinbase and Kraken have no real exchange-assigned sequence number for `first_up
 | first_update_id | int64 | Sequence start (exchange-specific; falls back to timestamp where no sequence id exists) |
 | last_update_id | int64 | Sequence number for replay ordering |
 | seq | int64 | The order messages arrived in: one number per message, shared with snapshots and checkpoints, that only ever rises for its recorder, across restarts and clock steps (numbers are reserved in blocks, so there are gaps). Compare only rows with the same `recorder`. Null before 0.16.0 |
-| recorder | string | Whose `seq` it is: the recording machine's name (its hostname by default). Null before 0.16.0 |
+| recorder | string | Whose `seq` it is: the recorder's name (its hostname by default) and its state folder's id, as in `lob-backup:3f9a01c2`. Null before 0.16.0 |
 
 ## snapshots
 
