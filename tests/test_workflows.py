@@ -111,7 +111,14 @@ def test_dependabot_never_raises_a_minimum_version():
     numpy 2.5 in the Python 3.11 lock, where it does not install. The locks change; the ranges don't."""
     cfg = yaml.safe_load((WORKFLOWS[0].parent.parent / "dependabot.yml").read_text())
     pip = {u["directory"]: u.get("versioning-strategy") for u in cfg["updates"] if u["package-ecosystem"] == "pip"}
-    assert pip == {"/": "widen", "/.github/requirements": "lockfile-only"}
+    assert pip == {"/": "lockfile-only", "/.github/requirements": "lockfile-only"}
+
+
+def test_dependabot_uses_only_values_it_accepts_for_pip():
+    """"widen" is not one of them: Dependabot refused the whole file, so no update ran (#122)."""
+    cfg = yaml.safe_load((WORKFLOWS[0].parent.parent / "dependabot.yml").read_text())
+    accepted = {"auto", "increase", "increase-if-necessary", "lockfile-only"}
+    assert all(u.get("versioning-strategy", "auto") in accepted for u in cfg["updates"] if u["package-ecosystem"] == "pip")
 
 
 CHECK = "python3 .github/scripts/check_pr_description.py"
