@@ -1,0 +1,1 @@
+{"asset": null, "raw": {"data": {"fundingRate": "-0.005", "markPrice": "66666.60", "nextFundingTime": "1760342400000", "symbol": "BTCUSDT"}, "topic": "tickers.BTCUSDT", "ts": 1, "type": "delta"}}

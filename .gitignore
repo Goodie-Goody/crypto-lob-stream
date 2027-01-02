@@ -41,3 +41,4 @@ htmlcov/*:Zone.Identifier
 # test fixtures (made by tools/make_features_golden.py)
 !tests/data/**/*.parquet
 !tests/data/**/*.json
+!fuzz/seeds/**/*.json

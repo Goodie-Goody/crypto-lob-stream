@@ -1,0 +1,1 @@
+{"asset": "BTC-USDT", "raw": {"action": "snapshot", "arg": {"channel": "books", "instId": "BTC-USDT"}, "data": [{"asks": [["65001.0", "0.3", "0", "1"]], "bids": [["65000.0", "0.5", "0", "1"]], "seqId": 100, "ts": "1700000000000"}]}}

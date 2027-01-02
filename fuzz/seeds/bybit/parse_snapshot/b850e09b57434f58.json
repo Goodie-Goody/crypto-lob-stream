@@ -1,0 +1,1 @@
+{"asset": "BTCUSDT", "raw": {"data": {"a": [["2", "1"]], "b": [["1", "1"]], "s": "BTCUSDT", "seq": 100, "u": 100}, "topic": "orderbook.50.BTCUSDT", "ts": 1, "type": "snapshot"}}

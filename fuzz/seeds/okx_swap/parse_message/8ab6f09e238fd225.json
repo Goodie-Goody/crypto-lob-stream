@@ -1,0 +1,1 @@
+{"asset": null, "raw": {"arg": {"channel": "funding-rate", "instId": "BTC-USDT-SWAP"}, "data": [{"fundingRate": "0.0001", "fundingTime": "1700006400000", "instId": "BTC-USDT-SWAP", "nextFundingTime": "1700035200000"}]}}

@@ -1,0 +1,1 @@
+{"asset": null, "raw": {"data": {"a": [["65001.0", "0.3"]], "b": [["65000.0", "0.5"]], "s": "BTCUSDT", "seq": 6000, "u": 6}, "topic": "orderbook.50.BTCUSDT", "ts": 1700000000000, "type": "delta"}}

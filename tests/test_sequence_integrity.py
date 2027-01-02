@@ -148,3 +148,21 @@ def test_binance_messages_covered_by_snapshot_are_not_a_reset(tmp_path):
     ))
     assert s._gap_buffer.get("binance:BTCUSDT", []) == []
     assert s._last_update_id["binance:BTCUSDT"] == 110
+
+
+def test_okx_counter_reset_keeps_its_levels_and_is_recorded_on_that_message(tmp_path):
+    # OKX resets its sequence in maintenance with seqId below prevSeqId (OKX v5 docs): the
+    # message's levels are real book changes, so they are kept, and the reset is recorded on it.
+    msgs = [
+        _okx("snapshot", 1000),
+        _okx("update", 1010, prev=1000),
+        _okx("update", 5, prev=1010),
+    ]
+    s = asyncio.run(_run(
+        tmp_path, "okx", "BTC-USDT", msgs,
+        done=lambda s: len(s._gap_buffer.get("okx:BTC-USDT", [])) >= 1,
+    ))
+    gap, = s._gap_buffer["okx:BTC-USDT"]
+    assert (gap["expected_update_id"], gap["received_update_id"]) == (1010, 1010)
+    reset_rows = [r for r in s._depth_buffer["okx:BTC-USDT"] if r["last_update_id"] == 5]
+    assert [(r["first_update_id"], r["side"], r["price"]) for r in reset_rows] == [(1010, "bid", 65000.0)]
